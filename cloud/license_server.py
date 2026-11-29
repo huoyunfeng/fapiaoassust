@@ -67,7 +67,7 @@ LIFETIME_EXP = 4102444800
 XUNHUPAY_APPID = "201906189707"
 # 商户密钥只从环境变量读取，严禁写进仓库；未配置时支付相关接口会明确报错
 XUNHUPAY_APPSECRET = (os.getenv("XUNHUPAY_APPSECRET") or "").strip()
-NOTIFY_URL = "http://182.92.198.99/api/payment/callback"
+NOTIFY_URL = "https://fapiao-assist.xyz/api/payment/callback"
 
 XUNHUPAY_CREATE_URL = "https://api.xunhupay.com/payment/do.html"     # 下单
 XUNHUPAY_QUERY_URL = "https://api.xunhupay.com/payment/query.html"   # 主动查单
@@ -476,6 +476,10 @@ LANDING_HTML = """<!doctype html>
     -webkit-background-clip:text;background-clip:text;color:transparent;
   }
   .subtitle{font-size:clamp(15px,2.2vw,19px);color:#c7d5ee;text-align:center}
+  .subtitle-pain{
+    margin-top:14px;font-size:clamp(16px,2.4vw,21px);font-weight:600;
+    color:#dbe7ff;text-align:center;letter-spacing:.2px;
+  }
   .desc{
     margin-top:16px;max-width:640px;text-align:center;color:var(--muted);
     font-size:14.5px;line-height:1.9;
@@ -513,11 +517,34 @@ LANDING_HTML = """<!doctype html>
     font-size:13.5px;letter-spacing:.4px;
   }
   .wx b{color:#fff;font-weight:600;letter-spacing:.6px}
+  .beian{width:100%;text-align:center;font-size:12.5px;color:var(--muted)}
+  .beian a{color:var(--muted);text-decoration:none}
+  .beian a:hover{color:#9ec5ff;text-decoration:underline}
+  .beian span{margin-left:14px}
   @media (max-width:520px){
     body{padding-top:52px}
     .grid{margin-top:38px;gap:14px}
     footer{margin-top:44px;justify-content:center;text-align:center}
   }
+  .demo{margin-top:64px;width:100%}
+  .demo-head{text-align:center;margin-bottom:20px}
+  .demo-head h2{font-size:clamp(20px,3vw,28px);margin-bottom:8px;letter-spacing:.2px}
+  .demo-head p{color:var(--muted);font-size:13.5px}
+  .demo-hint{color:#8fa2c2;font-size:13px;margin-top:8px;line-height:1.7}
+  .demo-cta{text-align:center;margin-bottom:26px}
+  .btn-trial{
+    display:inline-block;padding:16px 44px;border-radius:12px;
+    background:linear-gradient(135deg,#2563eb,#3b82f6);color:#fff;
+    font-size:17px;font-weight:700;letter-spacing:.5px;text-decoration:none;
+    box-shadow:0 10px 26px rgba(37,99,235,.45);
+    transition:transform .2s ease,box-shadow .2s ease;
+  }
+  .btn-trial:hover{transform:scale(1.05);box-shadow:0 14px 34px rgba(37,99,235,.6);color:#fff}
+  .btn-trial:active{transform:scale(1.02)}
+  .demo-box{position:relative;width:100%;aspect-ratio:16/9;border-radius:18px;overflow:hidden;
+    border:1px solid rgba(96,165,250,.28);box-shadow:0 24px 60px rgba(2,8,20,.6);background:#0a1120}
+  .demo-box iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+  @media (max-width:520px){.demo-box{aspect-ratio:4/5}}
 </style>
 </head>
 <body>
@@ -525,6 +552,7 @@ LANDING_HTML = """<!doctype html>
   <span class="badge"><i></i>本地部署 · 数据不出本机</span>
   <h1>发票报销核对助手</h1>
   <p class="subtitle">纯本地部署，保障数据绝对安全</p>
+  <p class="subtitle-pain">防重复报销、揪出金额异常，让月底对账效率提升 10 倍。</p>
   <p class="desc">
     自动识别发票、智能匹配报销单，一键核对差异。全部计算在本机完成，
     不上传、不留存，让财务核对又快又安心。
@@ -559,9 +587,24 @@ LANDING_HTML = """<!doctype html>
     </div>
   </div>
 
+  <section class="demo">
+    <div class="demo-head">
+      <h2>90 秒看懂怎么用</h2>
+      <p>自动播放 · 无需登录 · 支持全屏</p>
+      <p class="demo-hint">演示数据为虚构样例，看看系统如何帮财务揪出 3180 元的账目漏洞。</p>
+    </div>
+    <div class="demo-cta">
+      <a class="btn-trial" href="javascript:void(0)" onclick="alert('请联系客服微信 fengyunhuo123 获取安装包')">立即免费试用（限 50 张发票）</a>
+    </div>
+    <div class="demo-box">
+      <iframe src="/demo" title="产品功能演示" loading="lazy" allowfullscreen></iframe>
+    </div>
+  </section>
+
   <footer>
-    <span>© 发票报销核对助手 · 本地版</span>
-    <span class="wx">客服微信 <b>fengyunhuo123</b></span>
+    <span>© 2026 发票报销核对助手 版权所有。</span>
+    <span class="wx">客服微信 <b>fengyunhuo123</b> · 邮箱 969262806@qq.com</span>
+    <span class="beian"><a href="https://beian.miit.gov.cn" target="_blank" rel="noopener noreferrer">冀ICP备2026052474号-1</a><span>公安备案号：待审核通过后填入</span></span>
   </footer>
 </div>
 </body>

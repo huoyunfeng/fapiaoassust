@@ -12,9 +12,9 @@ body{
   background:radial-gradient(1200px 700px at 50% 0%,#1e293b 0%,#0b1220 60%,#070b14 100%);
   font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;
   display:flex;flex-direction:column;align-items:center;justify-content:center;
-  min-height:100vh;padding:24px;gap:16px;color:#cbd5e1;overflow:hidden;
+  height:100vh;min-height:100vh;padding:24px;color:#cbd5e1;overflow:hidden;
 }
-.stage{width:1280px;height:800px;transform-origin:center center;position:relative;flex:0 0 auto}
+.stage{width:1280px;height:800px;transform-origin:top left;position:relative;flex:0 0 auto}
 .frame{
   width:1280px;height:800px;border-radius:14px;overflow:hidden;position:relative;
   background:#f5f7fa;box-shadow:0 30px 80px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.06);
@@ -297,14 +297,19 @@ td.red{color:var(--danger-text);font-weight:700}
 }
 
 /* ============ 播放控制 ============ */
-.controls{width:1280px;display:flex;align-items:center;gap:14px;padding:0 6px}
+.controls{
+  position:fixed;left:0;right:0;bottom:0;z-index:50;margin:0 auto;
+  width:100%;max-width:1280px;display:flex;align-items:center;gap:14px;
+  padding:12px 18px calc(12px + env(safe-area-inset-bottom,0px));
+  background:linear-gradient(180deg,rgba(7,11,20,0),rgba(7,11,20,.92) 45%);
+}
 .ctrl-btn{
   width:38px;height:38px;border-radius:10px;border:1px solid rgba(255,255,255,.15);
   background:rgba(255,255,255,.07);color:#e2e8f0;font-size:15px;cursor:pointer;
   display:flex;align-items:center;justify-content:center;transition:all .2s;
 }
 .ctrl-btn:hover{background:rgba(255,255,255,.15)}
-.track{flex:1;height:6px;border-radius:999px;background:rgba(255,255,255,.12);overflow:hidden}
+.track{flex:1;min-width:60px;height:6px;border-radius:999px;background:rgba(255,255,255,.12);overflow:hidden}
 .track-fill{height:100%;width:0;background:linear-gradient(90deg,#3b82f6,#60a5fa);border-radius:999px}
 .dots{display:flex;gap:6px}
 .dot-btn{
@@ -313,6 +318,7 @@ td.red{color:var(--danger-text);font-weight:700}
 }
 .dot-btn.on{color:#fff;background:rgba(59,130,246,.25);border-color:rgba(96,165,250,.5)}
 .hintbar{font-size:12px;color:#64748b;white-space:nowrap}
+@media (max-width:760px){.hintbar{display:none}}
 /* 标注层：默认隐藏，按 i 显示（给现场讲解用，客户自己看不干扰） */
 .page-tag,.src,.page-ref{display:none !important}
 body.show-meta .page-tag{display:flex !important}
@@ -592,11 +598,16 @@ body.show-meta .page-ref{display:inline-flex !important}
   const navItems = [...document.querySelectorAll('#navLinks span')];
   const pageName = document.getElementById('pageName');
 
-  // 自适应缩放
+  // 自适应缩放：画面始终在可视区水平垂直居中
   function fit(){
-    const s = Math.min((window.innerWidth - 48) / 1280, (window.innerHeight - 130) / 800, 1);
-    stage.style.transform = 'scale(' + s + ')';
+    const compact = window.innerHeight < 520;   // iframe / 小窗：隐藏控制栏，画面纯居中
+    const ctrl = document.querySelector('.controls');
+    if (ctrl) ctrl.style.display = compact ? 'none' : 'flex';
+    const h = window.innerHeight - (compact ? 48 : 172);
+    const s = Math.min((window.innerWidth - 48) / 1280, h / 800, 1);
+    stage.style.width = (1280 * s) + 'px';
     stage.style.height = (800 * s) + 'px';
+    stage.style.transform = 'scale(' + s + ')';
   }
   window.addEventListener('resize', fit); fit();
 

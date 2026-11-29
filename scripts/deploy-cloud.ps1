@@ -3,14 +3,14 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\deploy-cloud.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\deploy-cloud.ps1 -Server root@1.2.3.4
 param(
-    [string]$Server = "root@182.92.198.99",
+    [string]$Server = "root@fapiao-assist.xyz",
     [string]$RemoteDir = "/opt/fapiao-license",
     [string]$Service = "fapiao-license"
 )
 
 $ErrorActionPreference = "Stop"
 $localFile = Join-Path $PSScriptRoot "..\cloud\license_server.py"
-$publicHealth = "http://182.92.198.99/health"
+$publicHealth = "https://fapiao-assist.xyz/health"
 
 if (-not (Test-Path $localFile)) { throw "找不到本地文件：$localFile" }
 
@@ -24,7 +24,7 @@ $remoteCmd = "cd $RemoteDir && python3 -m py_compile license_server.py.new && " 
     "cp -f license_server.py license_server.py.bak && " +
     "mv -f license_server.py.new license_server.py && " +
     "systemctl restart $Service && sleep 3 && " +
-    "systemctl is-active $Service && curl -fsS -m 5 http://127.0.0.1/health || " +
+    "systemctl is-active $Service && (curl -fsS -m 5 http://127.0.0.1:8000/health || curl -fsS -m 5 http://127.0.0.1/health) || " +
     "(echo ROLLED_BACK; cp -f license_server.py.bak license_server.py; " +
     "systemctl restart $Service; exit 1)"
 ssh $Server $remoteCmd
