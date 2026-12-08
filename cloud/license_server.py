@@ -505,26 +505,29 @@ LANDING_HTML = """<!doctype html>
     stroke-linecap:round;stroke-linejoin:round}
   .card h3{font-size:17.5px;margin-bottom:9px;font-weight:600;letter-spacing:.2px}
   .card p{font-size:13.8px;color:var(--muted);line-height:1.85}
-  footer{
-    margin-top:64px;width:100%;max-width:1040px;padding-top:28px;
-    border-top:1px solid var(--line);
-    display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;
-    color:var(--muted);font-size:13px;
+  /* 备案 Footer：背景极浅灰、居中、符合工信部与公安备案展示规范 */
+  .site-footer{
+    margin-top:64px;width:100%;max-width:1040px;
+    background:#f8f9fa;border-radius:12px;
+    padding:24px 20px;text-align:center;
+    font-size:13px;color:#606266;line-height:2;
   }
-  .wx{
-    display:inline-flex;align-items:center;gap:9px;padding:9px 16px;border-radius:10px;
-    border:1px solid rgba(34,197,94,.35);background:rgba(34,197,94,.08);color:#b9f6c9;
-    font-size:13.5px;letter-spacing:.4px;
+  .site-footer p{margin:0}
+  .site-footer .contact{margin-top:2px}
+  .site-footer .beian{margin-top:6px}
+  .site-footer a{
+    color:#606266;text-decoration:none;
+    transition:color .18s ease;
   }
-  .wx b{color:#fff;font-weight:600;letter-spacing:.6px}
-  .beian{width:100%;text-align:center;font-size:12.5px;color:var(--muted)}
-  .beian a{color:var(--muted);text-decoration:none}
-  .beian a:hover{color:#9ec5ff;text-decoration:underline}
-  .beian span{margin-left:14px}
+  .site-footer a:hover{color:#2563eb}
+  .site-footer .police{
+    display:inline-flex;align-items:center;gap:4px;margin-left:12px;
+  }
+  .site-footer .police img{width:14px;height:16px;display:block;flex:0 0 auto}
   @media (max-width:520px){
     body{padding-top:52px}
     .grid{margin-top:38px;gap:14px}
-    footer{margin-top:44px;justify-content:center;text-align:center}
+    .site-footer{margin-top:44px;padding:20px 14px}
   }
   .demo{margin-top:64px;width:100%}
   .demo-head{text-align:center;margin-bottom:20px}
@@ -601,10 +604,12 @@ LANDING_HTML = """<!doctype html>
     </div>
   </section>
 
-  <footer>
-    <span>© 2026 发票报销核对助手 版权所有。</span>
-    <span class="wx">客服微信 <b>fengyunhuo123</b> · 邮箱 969262806@qq.com</span>
-    <span class="beian"><a href="https://beian.miit.gov.cn" target="_blank" rel="noopener noreferrer">冀ICP备2026052474号-1</a><span>公安备案号：待审核通过后填入</span></span>
+  <footer class="site-footer">
+    <p class="copy">© 2026 发票报销核对助手 版权所有。</p>
+    <p class="contact">客服微信：fengyunhuo123 | 邮箱：969262806@qq.com</p>
+    <p class="beian">
+      <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">冀ICP备2026052474号</a><a class="police" href="https://beian.mps.gov.cn/#/query/webSearch?code=11011402058099" target="_blank" rel="noopener noreferrer"><img src="https://beian.mps.gov.cn/img/logo01.dd7ff50e.png" alt="公安备案图标" />京公网安备11011402058099号</a>
+    </p>
   </footer>
 </div>
 </body>
