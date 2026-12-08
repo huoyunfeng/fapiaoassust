@@ -518,8 +518,16 @@ def migrate_upload_dir(new_path: str,
     usage = storage_usage()
     try:
         probe = target
+        # 向上找到第一个真实存在的祖先目录；盘符不存在时 Path.parent 会停在
+        # 自身（如 Z:\ 的 parent 仍是 Z:\），必须显式跳出，否则死循环。
         while not probe.exists():
-            probe = probe.parent
+            parent = probe.parent
+            if parent == probe:
+                break
+            probe = parent
+        if not probe.exists():
+            return {"ok": False,
+                    "message": "目标磁盘或路径不存在，请确认盘符已挂载、网络盘已连接后再试"}
         free = shutil.disk_usage(str(probe)).free
         if free < usage["bytes"]:
             return {"ok": False,

@@ -25,17 +25,33 @@ def clean(v) -> str:
 
 
 def to_decimal(v) -> Optional[Decimal]:
-    """金额标准化：去除逗号/货币符号，量化到 0.01（四舍五入）。失败返回 None。"""
+    """金额标准化：去除逗号/货币符号，量化到 0.01（四舍五入）。失败返回 None。
+
+    NaN / Infinity / -Infinity / 超出上下文精度的超大数（如 1e309）
+    一律视为非法金额返回 None：它们不是业务可用的钱，且会让后续比较
+    （如 ``total_amount < 0``）抛 InvalidOperation，导致接口 500。
+    """
     if v is None or v == "":
         return None
     if isinstance(v, Decimal):
-        return v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    if isinstance(v, (int, float)):
-        return Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    s = str(v).replace(",", "").replace("，", "").replace("¥", "").replace("￥", "").strip()
+        value = v
+    elif isinstance(v, (int, float)):
+        try:
+            value = Decimal(str(v))
+        except (InvalidOperation, ValueError):
+            return None
+    else:
+        s = str(v).replace(",", "").replace("，", "").replace("¥", "").replace("￥", "").strip()
+        try:
+            value = Decimal(s)
+        except (InvalidOperation, ValueError):
+            return None
+    if not value.is_finite():
+        return None
     try:
-        return Decimal(s).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except (InvalidOperation, ValueError):
+        # 位数超过上下文精度（如 1e309）时 quantize 会抛 InvalidOperation
         return None
 
 

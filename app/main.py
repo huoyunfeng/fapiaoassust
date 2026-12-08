@@ -149,6 +149,24 @@ def create_app() -> FastAPI:
              "detail": str(exc)},
             status_code=503)
 
+    @app.exception_handler(OverflowError)
+    async def _handle_int_overflow(request, exc):
+        # FastAPI 的 int 参数接受任意精度 Python 整数；超过 2^63-1 传给 SQLite
+        # 会抛 OverflowError。统一按「参数越界」返回 400，避免脏数据请求打出 500。
+        return JSONResponse(
+            {"ok": False, "code": "PARAM_OUT_OF_RANGE",
+             "message": "参数数值超出允许范围，请检查 ID / 页码后重试"},
+            status_code=400)
+
+    @app.exception_handler(sqlite3.IntegrityError)
+    async def _handle_integrity(request, exc):
+        # 唯一索引/外键约束冲突属于客户端数据问题，不应暴露为 500
+        return JSONResponse(
+            {"ok": False, "code": "DATA_CONFLICT",
+             "message": "数据冲突：记录已存在或仍被其他数据引用",
+             "detail": str(exc)},
+            status_code=400)
+
     @app.exception_handler(OSError)
     async def _handle_oserror(request, exc):
         # ENOSPC (28) / ERROR_DISK_FULL (2)：上传附件或备份时磁盘满了

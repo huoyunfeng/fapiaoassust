@@ -271,7 +271,10 @@ async def set_invoice_category(invoice_id: int, category: str = Form(""),
     sync_reimburse: 空=1:1 时返回 need_confirm 让前端询问；1=同步总账；0=只改明细。
     version: 乐观锁版本（列表渲染时下发），过期返回 stale 提示。
     """
-    sync = None if sync_reimburse == "" else bool(int(sync_reimburse or 0))
+    try:
+        sync = _sync_flag(sync_reimburse)
+    except ValueError as e:
+        return _j({"ok": False, "message": str(e)})
     ver = int(version) if str(version).strip().isdigit() else None
     rver = int(reimburse_version) if str(reimburse_version).strip().isdigit() else None
     return _j(invoice_service.set_invoice_category(
@@ -445,7 +448,10 @@ async def update_template(template_id: int,
 
 @api.post("/reimburses/templates/{template_id}/copy")
 async def copy_template(template_id: int, new_name: str = Form(...)):
-    return _j(template_service.copy(template_id, new_name))
+    try:
+        return _j(template_service.copy(template_id, new_name))
+    except TemplateError as e:
+        return {"ok": False, "message": str(e)}
 
 
 @api.post("/reimburses/templates/{template_id}/delete")
@@ -1298,11 +1304,17 @@ def audit_list(limit: int = 100, target_type: str = "", action: str = "",
 @api.post("/companies")
 async def add_company(name: str = Form(...), tax_no: str = Form(...),
                       is_default: str = Form("")):
+    import sqlite3
+
     from app.repository import db
     from app.repository.repos import company_repo
-    with db.tx() as conn:
-        cid = company_repo.insert(conn, name.strip(), tax_no.strip().upper(),
-                                  is_default == "1")
+    try:
+        with db.tx() as conn:
+            cid = company_repo.insert(conn, name.strip(), tax_no.strip().upper(),
+                                      is_default == "1")
+    except sqlite3.IntegrityError:
+        # uq_company_tax_no：同一税号只能建一个抬头（大小写已统一为大写）
+        return _j({"ok": False, "message": "该税号已存在，请勿重复添加"})
     return _j({"id": cid})
 
 
