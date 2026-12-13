@@ -59,9 +59,9 @@ def recovery_code_page(request: Request):
 
 
 @auth.get("/plans", response_class=HTMLResponse)
-def plans_page(request: Request, feature: str = ""):
+def plans_page(request: Request, feature: str = "", trial: str = ""):
     return templates.TemplateResponse(request, "plans.html", {
-        "request": request, "feature": feature,
+        "request": request, "feature": feature, "trial": trial,
         "license": license_service.status(),
     })
 

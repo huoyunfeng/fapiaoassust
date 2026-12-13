@@ -483,11 +483,11 @@ function exportSelected(){
   _closeExportMenu();
   const ids = selectedIds();
   if(!ids.length){ toast('请先选择要导出的发票', false); return; }
-  window.location.href = '/api/invoices/export?ids=' + ids.join(',');
+  ExportProgress.run('/api/invoices/export', { ids: ids.join(',') }, '正在导出选中发票…');
 }
 function exportAll(){
   _closeExportMenu();
-  window.location.href = '/api/invoices/export';
+  ExportProgress.run('/api/invoices/export', null, '正在导出发票…');
 }
 function refreshSel(){
   const ids = selectedIds();
@@ -611,6 +611,12 @@ async function uploadFiles(e){
       // 额度用尽等业务拒绝是 HTTP 403 + {"ok":false,"code":...}（不在 data 里），
       // 必须先判这里，否则会被当成“导入成功”并掩盖真实原因。
       if(j && j.ok === false){
+        if(j.code === 'TRIAL_EXPIRED'){
+          // 50 张发票体验已结束：交给全局遮罩（App.trialExpired）弹升级买断引导
+          if(window.App && App.trialExpired) App.trialExpired(j.risks, j.message);
+          quotaHit = true;
+          break;
+        }
         if(j.code === 'LIMIT_EXCEEDED' || j.code === 'QUOTA_EXCEEDED'){
           // 额度耗尽：交给 App.quotaExhausted 弹升级卡片，这里不拼报错、不刷新页面
           quotaHit = true;

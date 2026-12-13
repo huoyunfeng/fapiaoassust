@@ -4,7 +4,8 @@
 1. 首次启动无账号 -> 只能访问初始化页；
 2. 未登录 -> 页面跳登录，接口返回 401；
 3. 普通员工：只保留「仪表盘 / 我的发票」，其余页面与写接口一律 403；
-4. 免费版：匹配中心、导出等受限功能前端拦截（页面跳升级页、接口 402）；
+4. 免费体验版：体验期内**全部高级能力放行**（匹配/报销单/差异报告/导出/风控/自定义字典），
+   50 张发票 + 1 份报销单用尽后统一返回 403 TRIAL_EXPIRED；
 5. 团队管理：仅管理员，且要求企业版。
 """
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -75,6 +76,17 @@ def _html_403(message: str) -> HTMLResponse:
 
 def _is_api(path: str) -> bool:
     return path.startswith("/api/")
+
+
+def _trial_expired_json() -> JSONResponse:
+    """免费体验已结束：统一 403 TRIAL_EXPIRED，前端据此弹「升级买断」遮罩。"""
+    risks = license_service.trial_risks()
+    return JSONResponse(
+        {"ok": False, "code": "TRIAL_EXPIRED", "risks": risks,
+         "msg": "免费体验已结束",
+         "message": (f"50张发票全流程体验已结束。系统为您发现了 {risks} 处风险。"
+                     "升级 199 元买断版，无限次使用。")},
+        status_code=403)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -205,12 +217,16 @@ class AuthMiddleware(BaseHTTPMiddleware):
                  "message": "系统正在生成备份/恢复数据，请稍候再操作"},
                 status_code=503)
 
-        # 5. 免费版受限功能：前端拦截 + 服务端兜底（防抓包绕过）
-        #    只读模式（授权到期）下不拦截读取类请求，客户数据资产必须随时可取
+        # 5. 免费体验版：体验期内高级能力全部放行（feature_allowed 已按体验状态判定），
+        #    只有在体验用尽后才会拦截；用尽时统一返回 TRIAL_EXPIRED 引导买断（防抓包绕过）。
         for prefix, feature in FREE_BLOCKED:
             if readonly and request.method in ("GET", "HEAD", "OPTIONS"):
                 break
             if path.startswith(prefix) and not license_service.feature_allowed(feature):
+                if license_service.trial_expired() \
+                        and feature in license_service.TRIAL_FEATURES:
+                    return (_trial_expired_json() if _is_api(path)
+                            else RedirectResponse("/plans?trial=expired"))
                 if _is_api(path):
                     return JSONResponse(
                         {"ok": False, "code": "UPGRADE_REQUIRED",
@@ -220,10 +236,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         status_code=403)
                 return RedirectResponse(f"/plans?feature={feature}")
 
-        # 5b. 自定义费用字典：免费版只保留基础字典，写操作一律拦截
+        # 5b. 自定义费用字典：体验期内可自由维护，体验用尽后写操作一律拦截
         if path.startswith("/api/categories") \
                 and request.method not in ("GET", "HEAD", "OPTIONS") \
                 and not license_service.feature_allowed("custom_categories"):
+            if license_service.trial_expired():
+                return _trial_expired_json()
             return JSONResponse(
                 {"ok": False, "code": "UPGRADE_REQUIRED",
                  "feature": "custom_categories", "msg": "需要升级才能使用",

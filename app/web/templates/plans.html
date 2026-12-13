@@ -234,13 +234,27 @@
     </div>
   </div>
 
+  {% if trial == 'expired' %}
+  <div class="pl-sec" style="border-left:4px solid #f59e0b;">
+    <h2>50 张发票全流程体验已结束</h2>
+    <div class="hint">
+      系统为您发现了 {{ license.quota.risks or 0 }} 处风险。升级 199 元买断版，无限次使用。
+      已导入的数据全部保留，激活后立即继续使用，无需重新录入。
+    </div>
+    <div class="pl-row">
+      <button class="pl-btn ghost" type="button" onclick="document.getElementById('activate').scrollIntoView({behavior:'smooth'})">使用订单号直接激活 →</button>
+    </div>
+  </div>
+  {% endif %}
+
   {% if feature %}
   <div class="pl-sec" style="border-left:4px solid #f59e0b;">
     <h2>该功能需要升级</h2>
     <div class="hint">
-      免费体验版仅支持基础台账（一次性 {{ license.quota.limit or license.trial_total }} 张发票额度）。
+      免费体验版在体验期内已开放全部高级能力（一次性 {{ license.quota.limit or license.trial_total }} 张发票 +
+      {{ license.quota.reimburse_limit or 1 }} 份报销单）；体验用尽后统一解锁需升级买断版。
       {% if feature == 'matching' %}智能匹配{% elif feature == 'export' %}数据导出{% elif feature == 'team' %}多账号团队管理{% endif %}
-      属于付费能力，升级后立即解锁，数据不受影响。
+      升级后立即解锁，数据不受影响。
     </div>
     <div class="pl-row">
       <button class="pl-btn ghost" type="button" onclick="document.getElementById('activate').scrollIntoView({behavior:'smooth'})">使用订单号直接激活 →</button>

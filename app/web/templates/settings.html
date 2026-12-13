@@ -182,11 +182,11 @@
 
     {% if section == 'rules' %}
     <!-- ============ 模块1：业务规则（含公司抬头配置） ============ -->
-    <div class="sg-pane active{% if lic.plan == 'free' %} rule-locked{% endif %}" id="pane-rules">
-      {% if lic.plan == 'free' %}
+    <div class="sg-pane active{% if not lic.features.rules %} rule-locked{% endif %}" id="pane-rules">
+      {% if not lic.features.rules %}
       <div class="free-banner">
         <span class="fb-ico">👑</span>
-        <div><b>当前为免费版</b>。升级基础版即可解锁智能风控拦截（税号白名单、拦截红冲、敏感词等）。</div>
+        <div><b>体验已结束</b>。升级基础版即可解锁智能风控拦截（税号白名单、拦截红冲、敏感词等）。</div>
         <a class="btn btn-sm" href="/plans">立即升级</a>
       </div>
       {% endif %}
@@ -360,11 +360,11 @@
 
     {% if section == 'categories' %}
     <!-- ============ 模块2：费用字典 ============ -->
-    <div class="sg-pane active{% if lic.plan == 'free' %} cat-locked{% endif %}" id="pane-cats">
-      {% if lic.plan == 'free' %}
+    <div class="sg-pane active{% if not lic.features.custom_categories %} cat-locked{% endif %}" id="pane-cats">
+      {% if not lic.features.custom_categories %}
       <div class="free-banner">
         <span class="fb-ico">👑</span>
-        <div><b>当前为免费版</b>。可使用系统内置基础字典，升级基础版即可自定义分类与模板。</div>
+        <div><b>体验已结束</b>。可使用系统内置基础字典，升级基础版即可自定义分类与模板。</div>
         <a class="btn btn-sm" href="/plans">立即升级</a>
       </div>
       {% endif %}
@@ -2681,7 +2681,7 @@ async function openCleanModal(){
 
 /** Tab4 导出诊断包 */
 function sgDiagnose(){
-  window.location.href = '/api/system/diagnose';
+  ExportProgress.run('/api/system/diagnose', null, '正在导出诊断包…');
 }
 
 /* ================================================================
@@ -2796,11 +2796,8 @@ async function reverifyLicense(){
 }
 
 // ===== 数据交接包（P2-3） =====
-async function exportHandover(){
-  await TaskLock.run('正在生成数据交接包…', async ()=>{
-    window.location.href = '/api/handover/export';
-    await new Promise(r=>setTimeout(r, 1500));
-  });
+function exportHandover(){
+  ExportProgress.run('/api/handover/export', null, '正在导出数据交接包…');
 }
 async function importHandover(input){
   const f = input.files[0]; input.value = '';

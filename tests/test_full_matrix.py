@@ -25,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
+from app.infra import machine as machine_mod
 from tests import matrix_support as sup
 
 
@@ -255,31 +256,31 @@ class TestCRoleMatrix:
 # D 免费版门禁
 # =====================================================================
 class TestDFreeGate:
-    def test_free_blocks_report_api(self, free_client):
+    """免费体验版：体验期内全功能放行，用尽后统一 403 TRIAL_EXPIRED。"""
+
+    def test_free_allows_report_api(self, free_client):
         r = free_client.get("/api/report/data")
-        assert r.status_code == 403
-        assert r.json()["code"] == "UPGRADE_REQUIRED"
-        assert r.json()["feature"] == "report"
+        assert not (r.status_code == 403
+                    and r.json().get("code") == "UPGRADE_REQUIRED")
 
-    def test_free_blocks_matching_api(self, free_client):
+    def test_free_allows_matching_api(self, free_client):
         r = free_client.post("/api/match/tasks")
-        assert r.status_code == 403
-        assert r.json()["feature"] == "matching"
+        assert not (r.status_code == 403
+                    and r.json().get("code") == "UPGRADE_REQUIRED")
 
-    def test_free_blocks_export(self, free_client):
+    def test_free_allows_export(self, free_client):
         r = free_client.get("/api/invoices/export")
-        assert r.status_code == 403
-        assert r.json()["feature"] == "export"
+        assert not (r.status_code == 403
+                    and r.json().get("code") == "UPGRADE_REQUIRED")
 
-    def test_free_page_redirects_to_plans(self, free_client):
+    def test_free_page_opens(self, free_client):
         r = free_client.get("/report", follow_redirects=False)
-        assert r.status_code in (302, 307)
-        assert "/plans?feature=report" in r.headers["location"]
+        assert r.status_code == 200
 
-    def test_free_blocks_custom_category_write(self, free_client):
+    def test_free_allows_custom_category_write(self, free_client):
         r = free_client.post("/api/categories", data={"name": "测试自定义"})
-        assert r.status_code == 403
-        assert r.json()["feature"] == "custom_categories"
+        assert not (r.status_code == 403
+                    and r.json().get("code") == "UPGRADE_REQUIRED")
 
     def test_free_can_read_categories(self, free_client):
         r = free_client.get("/api/categories")
@@ -289,10 +290,26 @@ class TestDFreeGate:
     def test_free_can_use_invoice_list(self, free_client):
         assert free_client.get("/invoices").status_code == 200
 
-    def test_free_blocks_audit_and_rules(self, free_client):
+    def test_free_blocks_audit_but_allows_rules(self, free_client):
         assert free_client.get("/api/audit").status_code == 403
-        assert free_client.post("/api/rules", data={
-            "name": "x", "rule_type": "amount"}).status_code == 403
+        r = free_client.post("/api/rules", data={"name": "x", "rule_type": "amount"})
+        assert not (r.status_code == 403
+                    and r.json().get("code") == "UPGRADE_REQUIRED")
+
+    def test_free_trial_expired_blocks_everything_paid(self, free_client):
+        """体验用尽后：高级接口统一 403 TRIAL_EXPIRED（前端弹升级买断遮罩）。"""
+        guard = machine_mod.load_guard()
+        guard["trial_expired"] = True
+        machine_mod.save_guard(guard)
+        try:
+            r = free_client.get("/api/report/data")
+            assert r.status_code == 403
+            assert r.json()["code"] == "TRIAL_EXPIRED"
+            assert "risks" in r.json()
+        finally:
+            guard = machine_mod.load_guard()
+            guard.pop("trial_expired", None)
+            machine_mod.save_guard(guard)
 
     def test_free_allows_license_and_status(self, free_client):
         assert free_client.get("/api/license/status").status_code == 200
@@ -1075,6 +1092,67 @@ class TestQBackupStorage:
         assert r.content[:2] == b"PK"
 
 
+class TestQAsyncExport:
+    """新异步导出端点：POST 返回 task_id → 轮询进度 → 下载 → 取走即删。
+
+    修复"桌面端点击导出无反应"：前端改为 POST 拿 task_id 后轮询并展示
+    悬浮进度卡，这里验证整条后端链路可用且不破坏旧 GET 端点。
+    """
+
+    @staticmethod
+    def _poll(client, task_id, timeout=15.0):
+        import time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            t = client.get(f"/api/export-task/{task_id}").json()["data"]["task"]
+            if t["state"] == "succeeded":
+                return t
+            if t["state"] == "failed":
+                raise AssertionError(f"导出任务失败: {t.get('error')}")
+            time.sleep(0.1)
+        raise AssertionError("导出任务未在时限内完成")
+
+    def test_invoices_async(self, client):
+        sup.manual_invoice(client, no="AE-1", total="10.00")
+        j = client.post("/api/invoices/export").json()["data"]
+        assert j["ok"] and j["task_id"]
+        t = self._poll(client, j["task_id"])
+        du = t["result"]["download_url"]
+        r = client.get(du)
+        assert r.status_code == 200 and r.content[:2] == b"PK"
+        # 一次性下载：取走即删，二次获取必须 404
+        assert client.get(du).status_code == 404
+
+    def test_invoices_async_selected(self, client):
+        sup.manual_invoice(client, no="AE-2", total="20.00")
+        j = client.post("/api/invoices/export", data={"ids": "1"}).json()["data"]
+        assert j["ok"] and j["task_id"]
+        t = self._poll(client, j["task_id"])
+        assert client.get(t["result"]["download_url"]).content[:2] == b"PK"
+
+    def test_report_async(self, client):
+        j = client.post("/api/report/export").json()["data"]
+        assert j["ok"] and j["task_id"]
+        t = self._poll(client, j["task_id"])
+        assert client.get(t["result"]["download_url"]).content[:2] == b"PK"
+
+    def test_handover_async(self, client):
+        sup.manual_invoice(client, no="AE-3", total="30.00")
+        j = client.post("/api/handover/export").json()["data"]
+        assert j["ok"] and j["task_id"]
+        t = self._poll(client, j["task_id"])
+        assert client.get(t["result"]["download_url"]).content[:2] == b"PK"
+
+    def test_diagnose_async(self, client):
+        j = client.post("/api/system/diagnose").json()["data"]
+        assert j["ok"] and j["task_id"]
+        t = self._poll(client, j["task_id"])
+        assert client.get(t["result"]["download_url"]).content[:2] == b"PK"
+
+    def test_export_task_unknown_is_404(self, client):
+        assert client.get("/api/export-task/does-not-exist").status_code == 404
+
+
 # =====================================================================
 # R 授权与套餐（只读接口，不发真实下单请求）
 # =====================================================================
@@ -1142,6 +1220,11 @@ class TestSDemo:
         assert anon_client.get("/demo/report").status_code == 200
 
     def test_demo_qr_png(self, anon_client):
+        # 微信二维码属于客户素材：qr.png 已在 .gitignore 中（不进版本库），
+        # 干净环境没有该文件时接口按设计返回 404（演示页有 onerror 兜底），跳过即可。
+        from app.web.pages import DEMO_ASSETS
+        if not (DEMO_ASSETS / "qr.png").is_file():
+            pytest.skip("本机未放置演示二维码素材 qr.png（gitignore 排除，非代码缺陷）")
         r = anon_client.get("/demo/qr.png")
         assert r.status_code == 200
         assert r.content[:8] == b"\x89PNG\r\n\x1a\n"

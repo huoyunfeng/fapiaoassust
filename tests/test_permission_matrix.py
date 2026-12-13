@@ -173,8 +173,12 @@ class TestPlanMatrix:
         f = env["lic"].PLANS["free"]
         assert f["monthly_invoice_quota"] is None
         assert f["trial_invoices"] == 50
-        for key in ("matching", "reimburse", "report", "export", "team",
-                    "rules", "audit", "handover", "custom_categories"):
+        # 免费体验 = 全功能体验：高级能力在体验期内全开，用尽后由 feature_allowed 回收
+        for key in ("matching", "reimburse", "report", "export",
+                    "rules", "custom_categories"):
+            assert f[key] is True, key
+        # 多账号协同/审计/交接仍为企业版专属
+        for key in ("team", "audit", "handover"):
             assert f[key] is False, key
 
     def test_basic_matrix(self, env):
@@ -203,56 +207,80 @@ class TestPlanMatrix:
         assert lic.feature_allowed("audit") is True
 
     def test_blocked_table_covers_all_paid_features(self):
-        from app.service.license_service import PLANS
+        from app.service.license_service import PLANS, TRIAL_FEATURES
         from app.web.middleware import FREE_BLOCKED
 
         features = {f for _prefix, f in FREE_BLOCKED}
         assert features == {"matching", "reimburse", "report", "export",
                             "rules", "audit", "handover"}
         for f in features:
-            assert PLANS["free"][f] is False
+            if f in TRIAL_FEATURES:
+                # 体验期内全开，只在体验用尽后拦截
+                assert PLANS["free"][f] is True, f
+            else:
+                assert PLANS["free"][f] is False, f
 
 
-# ---------------------------------------------------------------- 免费版拦截
-class TestFreeBlocking:
-    @pytest.mark.parametrize("path,feature", [
-        ("/matches", "matching"),
-        ("/reimburses", "reimburse"),
-        ("/report", "report"),
-    ])
-    def test_locked_pages_redirect_to_plans(self, client, path, feature):
+# ---------------------------------------------------------------- 免费体验版：全功能放行 / 用尽后拦截
+class TestFreeTrial:
+    @pytest.mark.parametrize("path", ["/matches", "/reimburses", "/report"])
+    def test_trial_pages_open(self, client, path):
+        """体验期内匹配中心 / 报销单 / 差异报告页面全部可进（不得置灰或跳升级页）。"""
         status, headers, _ = client.request(path)
-        assert status in (302, 307)
-        assert headers.get("location") == f"/plans?feature={feature}"
+        assert status == 200, (path, status, headers.get("location"))
 
-    @pytest.mark.parametrize("path,method,feature", [
-        ("/api/match/run", "POST", "matching"),
-        ("/api/audit?page=1", "GET", "audit"),
-        ("/api/rules", "POST", "rules"),
-        ("/api/handover/export", "GET", "handover"),
+    @pytest.mark.parametrize("path,method", [
+        ("/api/match/run", "POST"),
+        ("/api/rules", "POST"),
     ])
-    def test_locked_apis_return_403(self, client, path, method, feature):
+    def test_trial_feature_apis_not_blocked(self, client, path, method):
         status, _h, text = client.request(path, method, b"{}",
                                           {"Content-Type": "application/json"})
-        body = json.loads(text)
-        assert status == 403
-        assert body["code"] == "UPGRADE_REQUIRED"
-        assert body["feature"] == feature
+        body = json.loads(text or "{}")
+        assert not (status == 403
+                    and body.get("code") in ("UPGRADE_REQUIRED", "TRIAL_EXPIRED"))
 
-    def test_categories_write_blocked_but_read_allowed(self, client):
+    def test_trial_categories_write_allowed(self, client):
         status, _h, text = client.request("/api/categories", "POST", b"{}",
                                           {"Content-Type": "application/json"})
-        body = json.loads(text)
-        assert status == 403
-        assert body["code"] == "UPGRADE_REQUIRED"
-        assert body["feature"] == "custom_categories"
-
-        # GET 不受限（免费版可查看基础字典）
+        body = json.loads(text or "{}")
+        assert not (status == 403 and body.get("code") == "UPGRADE_REQUIRED")
+        # GET 也不受限
         status, _h, _ = client.request("/api/categories")
         assert status != 403
 
-    def test_quota_exhausted_returns_limit_exceeded(self, client, env):
-        # 体验额度已改为一次性 50 张（隐藏登记簿 + 注册表双写），直接把已用额度写满
+    def test_audit_still_enterprise_only(self, client):
+        """审计日志属于企业版专属，体验期也不开放（避免误导）。"""
+        status, _h, text = client.request("/api/audit?page=1")
+        body = json.loads(text or "{}")
+        assert status == 403
+        assert body["code"] == "UPGRADE_REQUIRED"
+
+    def test_trial_expired_blocks_features(self, client):
+        guard = machine_mod.load_guard()
+        guard["trial_expired"] = True
+        machine_mod.save_guard(guard)
+
+        # 接口：403 TRIAL_EXPIRED（不再是 UPGRADE_REQUIRED）
+        status, _h, text = client.request("/api/match/run", "POST", b"{}",
+                                          {"Content-Type": "application/json"})
+        body = json.loads(text or "{}")
+        assert status == 403
+        assert body["code"] == "TRIAL_EXPIRED"
+        assert "risks" in body
+
+        # 页面：跳升级页并带体验结束标记
+        status, headers, _ = client.request("/report")
+        assert status in (302, 307)
+        assert headers.get("location") == "/plans?trial=expired"
+
+        # 恢复现场，避免影响同一用例里的后续断言
+        guard = machine_mod.load_guard()
+        guard.pop("trial_expired", None)
+        machine_mod.save_guard(guard)
+
+    def test_quota_exhausted_returns_trial_expired(self, client, env):
+        # 体验额度为一次性 50 张（隐藏登记簿 + 注册表双写），直接把已用额度写满
         guard = machine_mod.load_guard()
         guard["trial_used"] = int(settings.trial_invoice_quota)
         machine_mod.save_guard(guard)
@@ -260,8 +288,7 @@ class TestFreeBlocking:
         status, _h, text = _upload(client)
         body = json.loads(text)
         assert status == 403
-        assert body["code"] == "LIMIT_EXCEEDED"
-        assert body["msg"] == "额度用尽"
+        assert body["code"] == "TRIAL_EXPIRED"
         assert body["limit"] == int(settings.trial_invoice_quota)
 
     def test_team_page_reachable_for_free(self, client):
@@ -324,12 +351,25 @@ class TestEnterprise:
 
 # ---------------------------------------------------------------- 设置页 UI
 class TestSettingsGatingUI:
-    def test_free_rules_banner_and_disabled(self, client):
+    def test_free_trial_rules_unlocked(self, client):
+        """体验期内风控规则页必须完全解锁（无遮罩、无 👑 横幅）。"""
         status, _h, html = client.request("/settings/rules")
         assert status == 200
-        assert "当前为免费版" in html and "升级基础版即可解锁智能风控拦截" in html
-        assert "rule-locked" in html
-        assert "当前为免费版，升级解锁风控规则" in html
+        assert '"sg-pane active rule-locked" id="pane-rules"' not in html
+        assert "升级基础版即可解锁智能风控拦截" not in html
+
+    def test_free_trial_rules_locked_after_expired(self, client):
+        guard = machine_mod.load_guard()
+        guard["trial_expired"] = True
+        machine_mod.save_guard(guard)
+        try:
+            _s, _h, html = client.request("/settings/rules")
+            assert '"sg-pane active rule-locked" id="pane-rules"' in html
+            assert "升级基础版即可解锁智能风控拦截" in html
+        finally:
+            guard = machine_mod.load_guard()
+            guard.pop("trial_expired", None)
+            machine_mod.save_guard(guard)
 
     def test_free_team_overlay(self, client):
         _s, _h, html = client.request("/settings/team")
@@ -342,9 +382,9 @@ class TestSettingsGatingUI:
         assert "数据交接包为企业版专属能力" in html
 
     def test_free_categories_readonly(self, client):
+        """体验期内费用字典可自定义（全功能体验），不再置灰。"""
         _s, _h, html = client.request("/settings/categories")
-        assert "cat-locked" in html
-        assert "免费版仅支持基础字典，升级后可自定义" in html
+        assert '"sg-pane active cat-locked" id="pane-cats"' not in html
 
     def test_basic_team_overlay_copy(self, client, env):
         _activate(env, "basic")
@@ -361,12 +401,26 @@ class TestSettingsGatingUI:
 
 # ---------------------------------------------------------------- 导航锁标记
 class TestNavLocks:
-    def test_free_nav_gold_lock(self, client):
+    def test_free_trial_nav_has_no_lock(self, client):
+        """体验期内导航不得出现任何 👑 锁图标或置灰（全功能体验）。"""
         _s, _h, html = client.request("/")
         for feature in ("reimburse", "matching", "report"):
             assert f'data-nav-feature="{feature}"' in html
-            assert f'data-locked-feature="{feature}"' in html
-        assert "👑" in html
+            assert f'data-locked-feature="{feature}"' not in html
+        assert 'class="lock-tag"' not in html
+
+    def test_free_nav_relocks_after_expired(self, client):
+        guard = machine_mod.load_guard()
+        guard["trial_expired"] = True
+        machine_mod.save_guard(guard)
+        try:
+            _s, _h, html = client.request("/")
+            for feature in ("reimburse", "matching", "report"):
+                assert f'data-locked-feature="{feature}"' in html
+        finally:
+            guard = machine_mod.load_guard()
+            guard.pop("trial_expired", None)
+            machine_mod.save_guard(guard)
 
     def test_basic_nav_no_locks(self, client, env):
         _activate(env, "basic")

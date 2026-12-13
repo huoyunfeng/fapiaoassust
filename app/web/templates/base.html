@@ -378,6 +378,28 @@ body.readonly-mode .nav-user button{opacity:.45;cursor:not-allowed;pointer-event
   <button class="undo-btn" type="button" onclick="undoDeleteNow()">撤销</button>
   <span class="undo-count" id="undoCount"></span>
 </div>
+<style>
+.export-card{position:fixed;top:64px;right:16px;width:300px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 8px 24px rgba(15,23,42,.15);padding:12px 14px;z-index:99999;display:none}
+.export-card.show{display:block}
+.export-card .ec-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.export-card .ec-title{font-size:14px;font-weight:600;color:#0f172a}
+.export-card .ec-close{background:none;border:none;cursor:pointer;color:#94a3b8;font-size:18px;line-height:1;padding:0}
+.export-card .ec-track{height:8px;background:#f1f5f9;border-radius:6px;overflow:hidden}
+.export-card .ec-bar{height:100%;width:0;background:linear-gradient(90deg,#4f46e5,#7c3aed);transition:width .4s ease;border-radius:6px}
+.export-card .ec-bar.indet{width:45%!important;animation:ecslide 1.1s infinite linear}
+@keyframes ecslide{0%{transform:translateX(-120%)}100%{transform:translateX(320%)}}
+.export-card .ec-row{display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:12px;color:#64748b}
+.export-card .ec-ok{color:#16a34a}
+.export-card .ec-no{color:#dc2626}
+</style>
+<div class="export-card" id="exportCard" role="status" aria-live="polite">
+  <div class="ec-head">
+    <span class="ec-title" id="exportTitle">正在导出…</span>
+    <button class="ec-close" type="button" aria-label="关闭" onclick="ExportProgress.hide()">×</button>
+  </div>
+  <div class="ec-track"><div class="ec-bar" id="exportBar"></div></div>
+  <div class="ec-row"><span id="exportMsg">准备中…</span><span id="exportPct">0%</span></div>
+</div>
 <div class="busy-bg" id="busyBg">
   <div class="busy-card">
     <div class="spinner"></div>
@@ -550,6 +572,20 @@ const App = {
     document.getElementById('upgradeMeta').innerHTML =
       '当前套餐：<b>免费体验版</b><br>所需套餐：<b>基础版及以上</b>'
       + '<br>升级后<b>立即解除</b>额度限制，已录入数据不受影响。';
+    document.getElementById('upgradeGo').href = '/plans?feature=quota';
+    document.getElementById('upgradeBg').classList.add('on');
+  },
+  // 免费体验（50 张发票 + 1 份报销单）已结束：高转化遮罩，突出已发现的风险与买断价
+  trialExpired(risks, message){
+    const n = (typeof risks === 'number') ? risks
+              : (((LICENSE.quota || {}).risks) || 0);
+    document.getElementById('upgradeTitle').textContent = '50 张发票全流程体验已结束';
+    document.getElementById('upgradeDesc').textContent =
+      message || ('50张发票全流程体验已结束。系统为您发现了 ' + n + ' 处风险。'
+                  + '升级 199 元买断版，无限次使用。');
+    document.getElementById('upgradeMeta').innerHTML =
+      '已发现风险：<b>' + n + ' 处</b><br>当前套餐：<b>免费体验版</b>'
+      + '<br>升级 <b>199 元买断版</b>：无限次发票解析、智能匹配、差异报告全部解锁。';
     document.getElementById('upgradeGo').href = '/plans?feature=quota';
     document.getElementById('upgradeBg').classList.add('on');
   },
@@ -734,6 +770,95 @@ function busyIndet(title,detail){
   busyShow(title,detail);
 }
 function busyDone(){ document.getElementById('busyBg').classList.remove('on'); }
+// ---- 通用异步导出：悬浮进度条 + 轮询 + 完成自动下载 ----
+// 解决桌面端 webview 下 window.location.href 下载「点了没反应」的问题。
+window.ExportProgress = {
+  _timer: null,
+  // postUrl: 异步导出端点；params: 对象/FormData；label: 卡片标题
+  async run(postUrl, params, label){
+    label = label || '正在导出…';
+    this._show(label);
+    let body;
+    if(params instanceof FormData){ body = params; }
+    else {
+      body = new FormData();
+      if(params){ for(const k in params){ if(Object.prototype.hasOwnProperty.call(params,k) && params[k]!=null) body.append(k, params[k]); } }
+    }
+    let resp;
+    try{ resp = await fetch(postUrl, { method:'POST', body }); }
+    catch(e){ this._fail('网络错误：'+e.message); return; }
+    let j={}; try{ j = await resp.json(); }catch(_){}
+    if(!resp.ok){
+      if(j && j.code==='UPGRADE_REQUIRED'){ this.hide(); if(window.App&&App.upgrade) App.upgrade('export','数据导出'); return; }
+      if(j && j.code==='TRIAL_EXPIRED'){ this.hide(); if(window.App&&App.trialExpired) App.trialExpired(); return; }
+      this._fail((j&&(j.message||j.msg))||('导出失败（HTTP '+resp.status+'）'));
+      return;
+    }
+    const d = j.data || j;
+    if(d.task_id){ this._poll(d.task_id); } else { this._fail('未返回任务标识'); }
+  },
+  _show(label){
+    const c=document.getElementById('exportCard'); if(!c) return;
+    c.classList.add('show');
+    document.getElementById('exportTitle').textContent = label;
+    const bar=document.getElementById('exportBar');
+    bar.style.background=''; bar.classList.remove('indet'); bar.style.width='0%';
+    document.getElementById('exportPct').textContent='0%';
+    const m=document.getElementById('exportMsg'); m.className=''; m.textContent='准备中…';
+  },
+  _set(pct, msg){
+    const bar=document.getElementById('exportBar');
+    bar.classList.remove('indet');
+    bar.style.width = Math.max(0,Math.min(100,pct)) + '%';
+    document.getElementById('exportPct').textContent = Math.round(pct) + '%';
+    if(msg) document.getElementById('exportMsg').textContent = msg;
+  },
+  _poll(taskId){
+    const tick = async () => {
+      let task = null;
+      try{
+        const r = await fetch('/api/export-task/'+encodeURIComponent(taskId));
+        const j = await r.json();
+        task = (j && j.data && j.data.task) || (j && j.task) || null;
+      }catch(_){ return; }
+      if(!task) return;
+      if(task.state === 'succeeded'){
+        clearInterval(this._timer); this._timer = null;
+        this._set(100, task.message || '完成');
+        this._finish(task.result);
+        return;
+      }
+      if(task.state === 'failed'){
+        clearInterval(this._timer); this._timer = null;
+        this._fail(task.error || '导出失败');
+        return;
+      }
+      this._set(typeof task.progress === 'number' ? task.progress : 0, task.message || '处理中…');
+    };
+    tick();
+    this._timer = setInterval(tick, 500);
+  },
+  _finish(result){
+    const m = document.getElementById('exportMsg');
+    m.className = 'ec-ok'; m.textContent = '✅ 导出完成，开始下载…';
+    if(result && result.download_url){
+      const a = document.createElement('a');
+      a.href = result.download_url; a.download = result.filename || '';
+      document.body.appendChild(a); a.click(); a.remove();
+    }
+    setTimeout(() => this.hide(), 1400);
+  },
+  _fail(txt){
+    clearInterval(this._timer); this._timer = null;
+    const bar = document.getElementById('exportBar');
+    bar.style.width = '100%'; bar.style.background = '#dc2626';
+    const m = document.getElementById('exportMsg');
+    m.className = 'ec-no'; m.textContent = '❌ ' + (txt || '导出失败');
+    if(window.toast) toast(txt || '导出失败', false);
+    setTimeout(() => this.hide(), 2600);
+  },
+  hide(){ const c=document.getElementById('exportCard'); if(c) c.classList.remove('show'); }
+};
 async function post(url, data, opts){
   // 兼容多种入参：FormData / 表单元素 / 普通对象 / 空，避免 new FormData({}) 抛 TypeError
   let fd;
@@ -825,6 +950,7 @@ function _watchUpgrade(res, url, isWrite){
   if(res && (res.status === 403 || res.status === 402) && typeof res.clone === 'function'){
     res.clone().json().then(j => {
       if(j && j.code === 'UPGRADE_REQUIRED') App.upgrade(j.feature || _featureFromUrl(url || ''));
+      else if(j && j.code === 'TRIAL_EXPIRED') App.trialExpired(j.risks, j.message);
       else if(j && j.code === 'READONLY') toast(j.message || '授权已到期，当前为只读模式，请续费后再操作', false);
       else if(j && (j.code === 'LIMIT_EXCEEDED' || j.code === 'QUOTA_EXCEEDED')) App.quotaExhausted(j.limit);
     }).catch(()=>{});

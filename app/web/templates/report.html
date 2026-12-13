@@ -1045,24 +1045,11 @@ async function exportExcel(){
                 'amount_diff','message']
     .concat(ADV_COLS.filter(c => S.colVis.has(c.k)).map(c => c.k));
   const uniq = [...new Set(cols)];
-  const qs = new URLSearchParams({filter:(S.view==='pending'||S.view==='active')?S.view:'',
-                                  q:S.q, cols:uniq.join(',')});
-  busyShow('正在导出 Excel…', '按当前筛选与可见列生成文件，数据量大时流式输出');
-  try {
-    const res = await fetch('/api/report/export?' + qs.toString());
-    if(!res.ok) throw new Error('导出失败（HTTP ' + res.status + '）');
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = '差异报告.xlsx';
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    toast('导出完成');
-  } catch(e) {
-    toast('导出失败：' + e.message, false);
-  } finally {
-    busyDone();
-  }
+  ExportProgress.run('/api/report/export', {
+    filter: (S.view==='pending'||S.view==='active') ? S.view : '',
+    q: S.q,
+    cols: uniq.join(',')
+  }, '正在导出差异报告…');
 }
 
 // ---------------- 操作：Loading 锁 + 状态翻转 + 并发防呆 ----------------

@@ -181,7 +181,7 @@ class TestDomain1License:
         st = env["lic"].status()
         assert st["activated"] is False
         assert "时间" in (st.get("error") or "")
-        assert env["lic"].features()["matching"] is False
+        assert env["lic"].features()["team"] is False
 
     def test_expired_license_is_readonly_not_free(self, env):
         # 模拟「曾激活、现已到期」：先把付费历史写入登记簿，再写入过期但仍合法的年费码

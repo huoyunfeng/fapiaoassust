@@ -170,8 +170,12 @@ _REG_SUBKEY = r"Software\FapiaoAssistant"
 _REG_VALUE_LAST = "last_run"
 # 免费体验累计已用张数：与机器码一起加密后写入；删库/清 AppData/改注册表都无法洗白
 _REG_VALUE_TRIAL = "trial"
+# 体验终结硬标记（50 张/1 份报销单用尽）：加密写入注册表，重装软件也无法恢复体验
+_REG_VALUE_EXPIRED = "trial_exp"
 # 体验额度密文缓存：值未变化就复用上次密文，避免每次状态判定都做一次 AES + 注册表写
 _REG_TRIAL_LAST = {"blob": ""}
+# 体验终结标记只写一次：已落盘后不再重复做 AES + 注册表写
+_TRIAL_EXP_LAST = {"written": False}
 _TRIAL_CACHE = {"value": None, "blob": "", "m": ""}
 
 
@@ -252,6 +256,41 @@ def _save_registry_trial(sealed: str) -> None:
         pass
 
 
+def _registry_trial_expired() -> bool:
+    """读注册表里的「体验已用尽」加密标记；解密失败/非本机写入一律不采信。"""
+    if not _registry_enabled():
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _REG_SUBKEY) as key:
+            raw, _type = winreg.QueryValueEx(key, _REG_VALUE_EXPIRED)
+        body = unseal(raw) if isinstance(raw, str) else None
+        if not body:
+            return False
+        obj = json.loads(body)
+        return bool(obj.get("x")) and str(obj.get("m", "")) == machine_code()
+    except Exception:
+        return False
+
+
+def _save_registry_trial_expired() -> None:
+    """体验用尽标记双写注册表：删除本地隐藏文件也无法恢复体验额度。"""
+    if not _registry_enabled():
+        return
+    if _TRIAL_EXP_LAST["written"]:
+        return
+    try:
+        import winreg
+
+        blob = seal(json.dumps({"m": machine_code(), "x": 1}))
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _REG_SUBKEY) as key:
+            winreg.SetValueEx(key, _REG_VALUE_EXPIRED, 0, winreg.REG_SZ, blob)
+        _TRIAL_EXP_LAST["written"] = True
+    except Exception:
+        pass
+
+
 def load_guard() -> dict:
     try:
         data = json.loads(guard_file().read_text(encoding="utf-8"))
@@ -263,6 +302,10 @@ def load_guard() -> dict:
         data["last_run_at"] = last
     # 合并体验额度：文件与注册表都解密后取最大值；任一被篡改都不影响判定
     data["trial_used"] = max(_decode_trial(data.get("trial")), _registry_trial())
+    # 合并体验终结标记：文件里没有、注册表里有 → 依然判定已用尽（删文件无效）
+    if data.get("trial_expired") or _registry_trial_expired():
+        data["trial_expired"] = True
+        _TRIAL_EXP_LAST["written"] = True
     return data
 
 
@@ -307,6 +350,8 @@ def save_guard(data: dict) -> None:
         if _REG_TRIAL_LAST["blob"] != sealed:
             _save_registry_trial(sealed)
             _REG_TRIAL_LAST["blob"] = sealed
+    if payload.get("trial_expired"):
+        _save_registry_trial_expired()
     payload.pop("trial_used", None)
     target = guard_file()
     try:

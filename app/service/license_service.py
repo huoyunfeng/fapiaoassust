@@ -45,15 +45,25 @@ CLOCK_ROLLBACK_TOLERANCE = 600
 # 每次最多 10 张，用完还得手动删四源+重启软件——50 张要搞 5 次，成本足够
 OFFLINE_TRIAL_MAX = 10
 
+# 免费体验期内开放的付费能力：体验期必须「全功能」可用，
+# 用尽后才统一回收（这才是让客户看见价值的商业策略）。
+TRIAL_FEATURES = ("matching", "reimburse", "report", "export", "rules",
+                  "custom_categories")
+# 免费体验可用的报销单份数：一次性 1 份，删除不退还
+TRIAL_REIMBURSE_LIMIT = 1
+
 # 套餐权益（免费版为一次性体验额度，不做月度重置）
 PLANS = {
     "free": {
         "name": "免费体验版", "price": "0 元", "monthly_invoice_quota": None,
         "trial_invoices": int(settings.trial_invoice_quota), "lifetime": False,
-        "matching": False, "reimburse": False, "report": False,
-        "export": False, "team": False, "devices": 1, "seat_limit": 1,
-        "rules": False, "audit": False, "handover": False, "custom_categories": False,
-        "desc": f"一次性体验 {int(settings.trial_invoice_quota)} 张发票额度，仅基础台账",
+        # 体验期内高级能力全开（feature_allowed 会在体验用尽后统一回收）
+        "matching": True, "reimburse": True, "report": True,
+        "export": True, "team": False, "devices": 1, "seat_limit": 1,
+        "rules": True, "audit": False, "handover": False, "custom_categories": True,
+        "desc": (f"一次性体验 {int(settings.trial_invoice_quota)} 张发票 + "
+                 f"{TRIAL_REIMBURSE_LIMIT} 份报销单，全功能可用（含智能匹配、"
+                 "差异报告、风控规则），用尽后仅保留台账查看"),
     },
     "basic": {
         "name": "基础版", "price": "199 元买断", "monthly_invoice_quota": None,
@@ -713,7 +723,17 @@ def plan_key() -> str:
 
 
 def features() -> dict:
-    return PLANS[plan_key()]
+    """当前**实际可用**的能力表（前端据此显示锁图标 / 置灰）。
+
+    免费体验版在体验期内开放全部高级能力；一旦体验用尽（trial_expired），
+    这些能力立即回收，前端导航与按钮会重新加锁。
+    """
+    plan = plan_key()
+    feats = dict(PLANS[plan])
+    if plan == "free" and trial_expired():
+        for key in TRIAL_FEATURES:
+            feats[key] = False
+    return feats
 
 
 def seat_limit() -> int:
@@ -788,7 +808,7 @@ def status() -> dict:
         "activated": active,
         "plan": current_plan,
         "plan_name": PLANS[current_plan]["name"],
-        "features": PLANS[current_plan],
+        "features": features(),
         "lifetime": lifetime,
         "exp": required,
         "exp_date": exp_date,
@@ -850,19 +870,90 @@ def _trial_used() -> int:
         return 0
 
 
+def _trial_reimburse_used() -> int:
+    """已用报销单份数（隐藏登记簿，删库不影响）。"""
+    try:
+        return max(0, int((machine_mod.load_guard() or {}).get("trial_reimburse", 0) or 0))
+    except Exception:
+        return 0
+
+
+def trial_expired() -> bool:
+    """免费体验是否已终结（50 张发票 / 1 份报销单用尽后未升级）。
+
+    判定只认隐藏登记簿里的**硬标记**（加密文件 + 注册表双写）：
+    清空数据库、重装软件、清理 AppData 都洗不掉该标记。
+    """
+    if plan_key() != "free":
+        return False
+    try:
+        return bool(machine_mod.load_guard().get("trial_expired"))
+    except Exception:
+        return False
+
+
+def _mark_trial_expired() -> None:
+    """写死「体验已用尽」标记：物理防重置，一旦写入永久生效。"""
+    try:
+        with machine_mod.GUARD_LOCK:
+            guard = machine_mod.load_guard()
+            if not guard.get("trial_expired"):
+                guard["trial_expired"] = True
+                # 冻结当时的风险数：清库后仍能在升级弹窗展示真实数字
+                guard["trial_risks"] = _count_risks()
+                machine_mod.save_guard(guard)
+                logger.info("免费体验已用尽：已写入不可篡改标记（文件+注册表）")
+    except Exception as e:
+        logger.warning("写入体验结束标记失败：%s", e)
+
+
 def trial_status() -> dict:
     total = int(settings.trial_invoice_quota)
     used = min(_trial_used(), total)
-    return {"limit": total, "used": used, "remaining": max(0, total - used), "trial": True}
+    reimburse_used = _trial_reimburse_used()
+    return {"limit": total, "used": used, "remaining": max(0, total - used),
+            "trial": True, "expired": trial_expired(),
+            "reimburse_limit": TRIAL_REIMBURSE_LIMIT,
+            "reimburse_used": reimburse_used,
+            "reimburse_remaining": max(0, TRIAL_REIMBURSE_LIMIT - reimburse_used)}
 
 
 def quota_status() -> dict:
     """额度展示：免费版为一次性体验额度，付费版不限。"""
     if plan_key() != "free":
         return {"limit": None, "used": 0, "remaining": None,
-                "month": "", "unlimited": True, "trial": False}
+                "month": "", "unlimited": True, "trial": False,
+                "expired": False, "reimburse_limit": None,
+                "reimburse_used": 0, "reimburse_remaining": None,
+                "risks": 0}
     t = trial_status()
-    return {**t, "month": "", "unlimited": False}
+    return {**t, "month": "", "unlimited": False, "risks": trial_risks()}
+
+
+def trial_risks() -> int:
+    """体验结束时给客户看的「已发现 X 处风险」。
+
+    用尽时刻会把当时的风险数冻结进登记簿，之后清空数据库也能展示真实数字。
+    """
+    try:
+        frozen = (machine_mod.load_guard() or {}).get("trial_risks")
+        if isinstance(frozen, int):
+            return max(0, frozen)
+    except Exception:
+        pass
+    return _count_risks()
+
+
+def _count_risks() -> int:
+    """实时统计风险数（异常 + 重复 + 未匹配 + 可疑），仅展示用，失败返回 0。"""
+    try:
+        from app.repository.repos import invoice_repo
+        with db.read() as conn:
+            counts = invoice_repo.count_by_status(conn) or {}
+        return int(sum(int(counts.get(key, 0) or 0)
+                       for key in ("ABNORMAL", "DUPLICATE", "UNMATCHED", "SUSPICIOUS")))
+    except Exception:
+        return 0
 
 
 def _ensure_trial_locked() -> bool:
@@ -892,6 +983,7 @@ def consume_invoice_quota(count: int = 1) -> None:
 
     首次消耗前强制联网锁：云端是唯一可信来源，本地删四源也无法让云端
     忘记这台机器已开启过免费额度；真离线时硬编码只允许 OFFLINE_TRIAL_MAX 张。
+    超过 50 张时立即写死「体验已用尽」标记（后续所有高级能力同步锁死）。
     """
     if count <= 0 or plan_key() != "free":
         return
@@ -900,10 +992,17 @@ def consume_invoice_quota(count: int = 1) -> None:
         guard = machine_mod.load_guard()
         used = int(guard.get("trial_used", 0) or 0)
 
+        if guard.get("trial_expired"):
+            raise QuotaExceeded(
+                f"免费体验已结束（共 {total} 张发票额度已用尽）。"
+                "升级 199 元买断版，无限次使用")
+
         if not guard.get("trial_locked"):
             locked = _ensure_trial_locked()
             if not locked:
                 if used + count > OFFLINE_TRIAL_MAX:
+                    # 注意：离线硬上限只是"未联网时的临时保护"，不是体验终结，
+                    # 联网后仍可继续用完剩余额度，因此这里**不**写用尽标记。
                     raise QuotaExceeded(
                         "当前离线环境，免费体验最多 " + str(OFFLINE_TRIAL_MAX)
                         + " 张（已用 " + str(used) + "）。"
@@ -914,10 +1013,42 @@ def consume_invoice_quota(count: int = 1) -> None:
             used = int(guard.get("trial_used", 0) or 0)
 
         if used + count > total:
+            # 只有额度真的用满时才算「体验终结」；单次多选超出剩余张数不终结体验，
+            # 客户仍可把剩下的几张导完。
+            if used >= total:
+                _mark_trial_expired()
             raise QuotaExceeded(
                 f"免费体验额度共 {total} 张，已用 {used} 张。"
-                "升级基础版/企业版后可不限额度导入")
+                "升级 199 元买断版后可不限额度导入")
         guard["trial_used"] = used + count
+        machine_mod.save_guard(guard)
+
+
+def consume_reimburse_quota(count: int = 1) -> None:
+    """报销单体验额度：免费版一次性 1 份，删除不退还（防"建了删、删了建"）。"""
+    if count <= 0 or plan_key() != "free":
+        return
+    with _QUOTA_LOCK:
+        guard = machine_mod.load_guard()
+        used = int(guard.get("trial_reimburse", 0) or 0)
+        if used + count > TRIAL_REIMBURSE_LIMIT:
+            if used >= TRIAL_REIMBURSE_LIMIT:
+                _mark_trial_expired()
+            raise QuotaExceeded(
+                f"免费体验最多 {TRIAL_REIMBURSE_LIMIT} 份报销单（已用 {used} 份）。"
+                "升级 199 元买断版后不限数量")
+        guard["trial_reimburse"] = used + count
+        machine_mod.save_guard(guard)
+
+
+def refund_reimburse_quota(count: int = 1) -> None:
+    """仅回退"未实际入库"的报销单预留（解析失败 / 重复文件）。"""
+    if count <= 0 or plan_key() != "free":
+        return
+    with _QUOTA_LOCK:
+        guard = machine_mod.load_guard()
+        guard["trial_reimburse"] = max(
+            0, int(guard.get("trial_reimburse", 0) or 0) - count)
         machine_mod.save_guard(guard)
 
 

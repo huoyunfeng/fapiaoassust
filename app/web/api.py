@@ -1,5 +1,7 @@
 """UI 层 - JSON API 路由。只做参数接收与结果返回，不含业务规则（§2 职责铁律）。"""
 import json
+import re
+import secrets
 import uuid
 import zipfile
 from pathlib import Path
@@ -163,9 +165,10 @@ async def upload_invoices(request: Request, files: List[UploadFile] = File(...),
         try:
             license_service.consume_invoice_quota(len(payload))
         except license_service.QuotaExceeded as e:
-            # 额度耗尽走专用错误码：前端弹升级卡片，而不是普通报错
+            # 体验用尽走专用错误码：前端弹「升级买断」遮罩，而不是普通报错
             return JSONResponse(status_code=403, content={
-                "ok": False, "code": "LIMIT_EXCEEDED", "msg": "额度用尽",
+                "ok": False, "code": "TRIAL_EXPIRED", "msg": "免费体验已结束",
+                "risks": license_service.trial_risks(),
                 "limit": int((license_service.quota_status() or {}).get("limit") or 0),
                 "message": str(e)})
         imported_count = 0
@@ -201,9 +204,10 @@ async def manual_invoice(
     try:
         license_service.consume_invoice_quota(1)
     except license_service.QuotaExceeded as e:
-        # 额度耗尽走专用错误码：前端弹升级卡片，而不是普通报错
+        # 体验用尽走专用错误码：前端弹「升级买断」遮罩，而不是普通报错
         return JSONResponse(status_code=403, content={
-            "ok": False, "code": "LIMIT_EXCEEDED", "msg": "额度用尽",
+            "ok": False, "code": "TRIAL_EXPIRED", "msg": "免费体验已结束",
+            "risks": license_service.trial_risks(),
             "limit": int((license_service.quota_status() or {}).get("limit") or 0),
             "message": str(e)})
     fields = {
@@ -361,6 +365,15 @@ async def import_reimburses(request: Request, file: UploadFile = File(...),
             fc = None
     except json.JSONDecodeError:
         return {"ok": False, "message": "fields_config 必须是合法 JSON"}
+    # 免费体验：报销单一次性 1 份。先预留额度，未实际入库（重复文件/解析失败/覆盖旧批次）再退回。
+    try:
+        license_service.consume_reimburse_quota(1)
+    except license_service.QuotaExceeded as e:
+        return JSONResponse(status_code=403, content={
+            "ok": False, "code": "TRIAL_EXPIRED", "msg": "免费体验已结束",
+            "risks": license_service.trial_risks(),
+            "limit": getattr(license_service, "TRIAL_REIMBURSE_LIMIT", 1),
+            "message": str(e)})
     try:
         # Excel 解析+落库为阻塞操作，放线程池执行，避免卡住事件循环
         result = await run_in_threadpool(
@@ -373,8 +386,13 @@ async def import_reimburses(request: Request, file: UploadFile = File(...),
             overwrite_batch_id=overwrite_batch_id.strip() or None,
         )
     except Exception as e:
+        license_service.refund_reimburse_quota(1)
         logger.exception("报销单导入异常")
         return {"ok": False, "message": f"导入异常：{e}"}
+    # 覆盖旧批次 / 重复文件 / 零入库都不算新增一份体验报销单
+    if not (result.get("ok") and int(result.get("imported", 0) or 0) > 0
+            and not result.get("overwrite_performed")):
+        license_service.refund_reimburse_quota(1)
     # 报销单导入属于财务操作（员工被中间件整段拦截），归属统一为共享数据
     return _j(result)
 
@@ -482,13 +500,25 @@ async def manual_reimburse(
     operator: str = Form("admin"),
 ):
     """手动录入单条报销单（设计 §12.4 降级入口）。"""
-    return _j(reimburse_service.manual_create({
+    # 免费体验：报销单一次性 1 份（与 Excel 导入共用同一份额度）
+    try:
+        license_service.consume_reimburse_quota(1)
+    except license_service.QuotaExceeded as e:
+        return JSONResponse(status_code=403, content={
+            "ok": False, "code": "TRIAL_EXPIRED", "msg": "免费体验已结束",
+            "risks": license_service.trial_risks(),
+            "limit": getattr(license_service, "TRIAL_REIMBURSE_LIMIT", 1),
+            "message": str(e)})
+    result = reimburse_service.manual_create({
         "reimburse_no": reimburse_no, "submitter": submitter,
         "reimburse_date": reimburse_date, "period_start": period_start,
         "period_end": period_end, "expense_type": expense_type,
         "amount": amount, "invoice_no": invoice_no,
         "invoice_date": invoice_date, "remark": remark,
-    }, operator))
+    }, operator)
+    if not result.get("ok"):
+        license_service.refund_reimburse_quota(1)
+    return _j(result)
 
 
 @api.post("/reimburses/{reimburse_id}/category")
@@ -847,6 +877,90 @@ def export_report(filter: str = "", q: str = "", cols: str = ""):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="report.xlsx"'},
     )
+
+
+# ---------------------------------------------------------------- 异步导出（带进度条）
+# 桌面端 webview 下 window.location.href 触发的下载没有应用内反馈，体感是「点了没反应」。
+# 统一改为后台任务：前端拿 task_id 显示悬浮进度条，完成后由 /api/downloads/{token} 取文件。
+_DOWNLOAD_DIR = settings.data_dir / "downloads"
+_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _submit_download_task(kind: str, builder):
+    """builder(on_progress) -> (filename: str, data: bytes)。落盘后返回 task_id。"""
+    def runner(on_progress=None):
+        filename, data = builder(on_progress)
+        token = secrets.token_urlsafe(12)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "export.bin"
+        fpath = _DOWNLOAD_DIR / f"{token}_{safe}"
+        fpath.write_bytes(data)
+        return {"filename": filename, "size": len(data),
+                "download_url": f"/api/downloads/{token}"}
+    return task_service.create_task(kind, runner)
+
+
+@api.get("/downloads/{token}")
+async def download_generated(token: str):
+    """下载异步任务生成的文件（一次性，取走即删）。"""
+    matches = list(_DOWNLOAD_DIR.glob(f"{token}_*"))
+    if not matches:
+        return JSONResponse(status_code=404,
+                            content={"ok": False, "message": "文件不存在或已过期"})
+    fpath = matches[0]
+    orig = fpath.name[len(token) + 1:]
+    return FileResponse(
+        str(fpath), filename=orig,
+        background=BackgroundTask(lambda: fpath.unlink(missing_ok=True)))
+
+
+@api.get("/export-task/{task_id}")
+async def export_task_status(task_id: str):
+    """导出任务状态轮询。刻意放在非 admin 前缀下，财务等非管理员也能查自己的导出任务。"""
+    info = await run_in_threadpool(task_service.get_task, task_id)
+    if not info:
+        return JSONResponse(status_code=404,
+                            content={"ok": False, "message": "任务不存在或已过期"})
+    return _j({"ok": True, "task": info})
+
+
+@api.post("/invoices/export")
+async def export_invoices_async(request: Request, status: str = Form(""),
+                                q: str = Form(""), ids: str = ""):
+    """异步导出发票：返回 task_id，前端轮询 /api/export-task/{id} 拿进度。"""
+    from datetime import datetime
+    id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()] if ids else None
+    user = getattr(request.state, "user", None)
+    owner = None if auth_service.is_staff(user) else user["id"]
+
+    def builder(on_progress=None):
+        on_progress(8, "正在查询发票数据…")
+        data = invoice_service.export_excel(
+            status=status or None, keyword=q or None,
+            ids=id_list, owner_user_id=owner)
+        on_progress(85, "正在生成 Excel 文件…")
+        return f"发票清单_{datetime.now():%Y%m%d_%H%M}.xlsx", data
+
+    tid = _submit_download_task("invoices_export", builder)
+    return _j({"ok": True, "task_id": tid})
+
+
+@api.post("/report/export")
+async def export_report_async(filter: str = Form(""), q: str = Form(""), cols: str = Form("")):
+    """异步导出差异报告：与当前视图（筛选/关键词/可见列）保持一致。"""
+    from datetime import datetime
+    col_keys = [c.strip() for c in cols.split(",") if c.strip()] or None
+
+    def builder(on_progress=None):
+        on_progress(8, "正在汇总差异数据…")
+        stream = report_service.export_excel_stream(
+            filter or "", (q or "").strip(), col_keys)
+        on_progress(55, "正在生成 Excel 文件…")
+        data = b"".join(stream)
+        on_progress(85, "正在准备下载…")
+        return f"差异报告_{datetime.now():%Y%m%d_%H%M}.xlsx", data
+
+    tid = _submit_download_task("report_export", builder)
+    return _j({"ok": True, "task_id": tid})
 
 
 # ---------------------------------------------------------------- 发票详情抽屉
@@ -1322,6 +1436,24 @@ async def handover_export():
         return _j({"ok": False, "message": str(e)})
 
 
+@api.post("/handover/export")
+async def handover_export_async():
+    """异步导出数据交接包（带进度条）。"""
+    try:
+        def builder(on_progress=None):
+            on_progress(8, "正在收集发票与报销单…")
+            result = handover_service.export_handover()
+            on_progress(55, "正在打包附件…")
+            zpath = Path(result["zip_path"])
+            data = zpath.read_bytes()
+            on_progress(90, "正在准备下载…")
+            return zpath.name, data
+        tid = _submit_download_task("handover_export", builder)
+        return _j({"ok": True, "task_id": tid})
+    except backup_service.BackingUpError as e:
+        return JSONResponse(status_code=409, content={"ok": False, "message": str(e)})
+
+
 @api.post("/handover/import")
 async def handover_import(file: UploadFile = File(...)):
     """导入交接包：按发票号/单号去重合并，绝不覆盖本机已有账目。"""
@@ -1463,3 +1595,17 @@ async def system_diagnose():
     except Exception as e:
         logger.exception("diagnose 失败")
         return _j({"ok": False, "message": f"导出失败：{e}"})
+
+
+@api.post("/system/diagnose")
+async def system_diagnose_async():
+    """异步导出诊断包（带进度条）。"""
+    def builder(on_progress=None):
+        on_progress(8, "正在收集日志与配置…")
+        zpath = backup_service.export_diagnose()
+        on_progress(60, "正在打包…")
+        data = Path(zpath).read_bytes()
+        on_progress(90, "正在准备下载…")
+        return Path(zpath).name, data
+    tid = _submit_download_task("system_diagnose", builder)
+    return _j({"ok": True, "task_id": tid})

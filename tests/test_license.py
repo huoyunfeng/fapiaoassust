@@ -107,8 +107,17 @@ class TestActivation:
         with pytest.raises(env["lic"].CloudError):
             env["lic"].activate("ORD-1")
 
-    def test_free_plan_blocks_matching(self, env):
-        assert env["lic"].feature_allowed("matching") is False
+    def test_free_trial_allows_matching_until_expired(self, env):
+        """免费体验期=全功能体验：匹配可用；体验用尽后立即锁死。"""
+        lic = env["lic"]
+        assert lic.feature_allowed("matching") is True
+        assert lic.trial_expired() is False
+        guard = machine_mod.load_guard()
+        guard["trial_expired"] = True
+        machine_mod.save_guard(guard)
+        assert lic.trial_expired() is True
+        assert lic.feature_allowed("matching") is False
+        assert lic.feature_allowed("export") is False
 
 
 # ---------------------------------------------------------------- 免费体验额度
@@ -399,7 +408,8 @@ def test_dev_mode_off_keeps_free_limits(env, monkeypatch):
     lic = env["lic"]
     assert lic.status()["dev_mode"] is False
     assert lic.status()["plan"] == "free"
-    assert lic.feature_allowed("export") is False
+    # 体验期内高级能力全开（全功能体验），用尽后才回收
+    assert lic.feature_allowed("export") is True
     with pytest.raises(lic.QuotaExceeded):
         lic.consume_invoice_quota(int(settings.trial_invoice_quota) + 1)
 

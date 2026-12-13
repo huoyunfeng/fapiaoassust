@@ -164,10 +164,16 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(QuotaExceeded)
     async def _handle_quota_exceeded(request, exc):
+        # 免费体验额度（50 张发票 / 1 份报销单）用尽：统一 403 TRIAL_EXPIRED，
+        # 前端据此弹出「升级 199 元买断版」遮罩，而不是普通业务报错。
+        from app.service import license_service
         return JSONResponse(
-            {"ok": False, "code": "QUOTA_EXCEEDED",
+            {"ok": False, "code": "TRIAL_EXPIRED",
+             "risks": license_service.trial_risks(),
+             "limit": int((license_service.quota_status() or {}).get("limit") or 0),
+             "msg": "免费体验已结束",
              "message": str(exc)},
-            status_code=400)
+            status_code=403)
 
     app.include_router(pages)
     app.include_router(auth)
