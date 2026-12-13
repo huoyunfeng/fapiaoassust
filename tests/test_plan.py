@@ -187,7 +187,8 @@ class TestBoundary:
 
     def test_amount_negative_red_flush(self, env):
         r = env["inv"].import_files([("a.xml", "", xml_invoice("B1000000002", "-100.00", amount="-100.00"))])[0]
-        assert r["status"] == "NORMAL"
+        # 核心规则「拦截红冲」默认开启：负数发票落异常，红冲标记仍需正确写入
+        assert r["status"] == "ABNORMAL" and "红冲" in r["message"]
         with env["db"].read() as conn:
             inv = env["invoice_repo"].get(conn, r["invoice_id"])
             assert inv["is_red_flush"] == 1  # 红冲标记
@@ -201,8 +202,14 @@ class TestBoundary:
         assert r["status"] == "ABNORMAL" and "晚于今天" in r["message"]
 
     def test_date_ten_years_ago(self, env):
+        # 核心规则「限制跨期」默认开启（本年度口径）：2010 年的发票按跨期阻断
         r = env["inv"].import_files([("a.xml", "", xml_invoice("B2000000002", "100.00", date="2010-01-01"))])[0]
-        assert r["status"] == "NORMAL" and "过旧" in r["message"]  # WARN 不阻断
+        assert r["status"] == "ABNORMAL" and "跨期" in r["message"]
+        # 关闭跨期规则后，过旧日期本身只是提醒（WARN 不阻断）
+        with env["db"].tx() as conn:
+            conn.execute("UPDATE rule SET enabled = 0 WHERE rule_type = 'cross_period'")
+        r2 = env["inv"].import_files([("b.xml", "", xml_invoice("B2000000004", "100.00", date="2010-01-01"))])[0]
+        assert r2["status"] == "NORMAL" and "过旧" in r2["message"]
 
     def test_date_cross_year(self, env):
         """跨年期间外扣分（走第二阶段：报销单不填号，日期维度正常参与）。"""

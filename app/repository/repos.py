@@ -1052,7 +1052,7 @@ class RuleRepo:
         conn.execute(
             """UPDATE rule SET name = ?, rule_type = ?, scope = ?, action = ?,
                priority = ?, stop_on_fail = ?, config = ?, tags = ?, is_core = ?,
-               enabled = ? WHERE id = ?""",
+               enabled = ?, effective_from = ? WHERE id = ?""",
             (data["name"], data["rule_type"],
              data.get("scope") or "invoice", data.get("action") or "block",
              data.get("priority", 100),
@@ -1060,7 +1060,8 @@ class RuleRepo:
              json.dumps(data.get("config") or {}, ensure_ascii=False),
              json.dumps(data.get("tags") or [], ensure_ascii=False),
              1 if data.get("is_core") else 0,
-             1 if data.get("enabled", True) else 0, rid),
+             1 if data.get("enabled", True) else 0,
+             (data.get("effective_from") or "").strip(), rid),
         )
 
     def next_priority(self, conn: sqlite3.Connection) -> int:

@@ -78,6 +78,14 @@ class RuleEngine:
         rt = rule.rule_type
         sev = rule_severity(rule)
 
+        # 生效起始日门禁：开票日期早于该日期的发票不套用本规则（空 = 不限）
+        eff = (rule.effective_from or "").strip()
+        if eff:
+            d = getattr(dto, "invoice_date" if isinstance(dto, InvoiceDTO)
+                        else "reimburse_date", None)
+            if d and str(d)[:10] < eff:
+                return False
+
         if rt == "buyer_tax_no":
             if not isinstance(dto, InvoiceDTO):
                 return False
@@ -189,9 +197,9 @@ class RuleEngine:
             return False
 
         if rt == "cross_period" and isinstance(dto, InvoiceDTO):
-            # 默认 period 模式依赖报销单期间，在 validate_pair 中处理；
-            # year / days / custom 为发票单侧判定，导入校验与匹配时都生效。
-            mode = str(cfg.get("mode") or "period")
+            # 跨期属核心风控，默认开启即生效：未显式配置模式时按「本年度」校验。
+            # 不默认用 period（报销期间内），否则发票日期早于报销期间的正常场景会被误伤。
+            mode = str(cfg.get("mode") or "year")
             inv_date = _as_date(dto.invoice_date)
             if mode in ("year", "days", "custom") and inv_date is not None:
                 if mode == "year" and inv_date.year != date.today().year:
@@ -246,8 +254,13 @@ class RuleEngine:
                             if r.enabled and (r.scope or "invoice") == "invoice"
                             and r.rule_type == "cross_period"),
                            key=lambda r: r.priority):
-            # year / days 模式不依赖报销期间，已在 _apply 中处理
-            if str((rule.config or {}).get("mode") or "period") != "period":
+            # year / days / custom 模式不依赖报销期间，已在 _apply 中处理；
+            # 只有显式选择「报销期间内」才在此按报销单起止日期校验
+            if str((rule.config or {}).get("mode") or "") != "period":
+                continue
+            # 生效起始日门禁：早于规则生效日的发票不套用该规则
+            eff = (rule.effective_from or "").strip()
+            if eff and str(invoice.invoice_date)[:10] < eff:
                 continue
             if start and invoice.invoice_date < start:
                 issues.append(Issue(

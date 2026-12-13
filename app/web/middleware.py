@@ -171,8 +171,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 if not path.startswith(EMPLOYEE_API_PREFIX):
                     return JSONResponse({"ok": False, "message": "无权限访问该接口"},
                                         status_code=403)
-            elif path not in EMPLOYEE_PAGES and not path.startswith("/invoices/") \
-                    and not path.startswith("/settings"):
+            elif path not in EMPLOYEE_PAGES and not path.startswith("/invoices/"):
                 return _html_403("普通员工仅可访问仪表盘与我的发票")
 
         # 4b. 授权失效只读模式：主设备管理员可登录、查看、导出、下载备份，写操作统一拦截；
@@ -259,7 +258,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 if _is_api(path):
                     return JSONResponse({"ok": False, "message": "仅管理员可操作"},
                                         status_code=403)
-                # 页面统一回到「业务规则」，不把无权限用户留在空白页
+                # 页面统一回到业务规则；员工无权进任何设置页，直接回仪表盘
+                if user.get("role") == "employee":
+                    return RedirectResponse("/", status_code=302)
                 return RedirectResponse("/settings/rules", status_code=302)
             if path.startswith("/api/team") \
                     and not license_service.feature_allowed("team"):

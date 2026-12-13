@@ -236,6 +236,8 @@
           <label class="sg-switch">
             <input type="checkbox" {{ 'checked' if c.enabled else '' }}
                    data-id="{{ c.id }}" data-type="{{ c.rule_type }}" data-name="{{ c.name }}"
+                   data-eff="{{ c.effective_from or '' }}"
+                   title="{% if c.effective_from %}仅对开票日期 ≥ {{ c.effective_from }} 的发票生效{% else %}对所有历史发票生效{% endif %}"
                    onchange="sgCoreToggle(this)">
             <span>{{ c.name }}</span>
           </label>
@@ -620,9 +622,23 @@
                 <code id="uploadPathNow" style="background:#f5f7fa;padding:4px 10px;border-radius:4px;font-size:12px;">读取中…</code>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <input id="uploadPathNew" placeholder="新路径（绝对路径，如 D:\fapiao\uploads）" style="width:380px;" onkeydown="if(event.key==='Enter')migrateUploadPathAsync()">
-                <button class="btn btn-outline" id="btnMigrate" onclick="migrateUploadPathAsync()">迁移到新路径</button>
+                <button class="btn btn-outline" onclick="pickUploadDir()">选择目录</button>
+                <code id="uploadPathNew" style="background:#f5f7fa;padding:4px 10px;border-radius:4px;font-size:12px;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">未选择新目录</code>
+                <button class="btn btn-outline" id="btnMigrate" onclick="migrateUploadPathAsync()" disabled>迁移到新路径</button>
               </div>
+            </div>
+          </div>
+
+          <div style="margin-top:18px;padding-top:18px;border-top:1px solid var(--border-light);">
+            <h3 class="sg-sub" style="font-size:14px;font-weight:600;margin-bottom:4px;">导出文件保存位置</h3>
+            <p class="muted" style="font-size:12px;color:#909399;margin-bottom:10px;">默认自动选择非系统盘（优先 D 盘），避免写入系统盘时被安全软件拦截；也可手动指定。</p>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="muted" style="font-size:12px;color:#909399;">当前路径：</span>
+              <code id="exportPathNow" style="background:#f5f7fa;padding:4px 10px;border-radius:4px;font-size:12px;">读取中…</code>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;">
+              <button class="btn btn-outline" onclick="exportPickDir()">选择保存目录</button>
+              <button class="btn btn-outline" onclick="exportResetDir()">恢复自动选择</button>
             </div>
           </div>
         </div>
@@ -909,6 +925,10 @@ const SG_COMPANIES = {{ companies|tojson }};
 const SG_CORE_CFG = {
   {% for c in core_rules %}"{{ c.id }}": {{ c.config|tojson }}{{ "," if not loop.last }}{% endfor %}
 };
+// 核心规则当前生效起始日（按开票日期）：空 = 不限
+const SG_CORE_EFF = {
+  {% for c in core_rules %}"{{ c.id }}": "{{ c.effective_from or '' }}"{{ "," if not loop.last }}{% endfor %}
+};
 /* ===== 系统与安全：三 Tab 切换（管理员心智模型） ===== */
 function sgSecTab(el, paneId){
   document.querySelectorAll('#pane-system .tab').forEach(t=>t.classList.remove('active'));
@@ -997,12 +1017,16 @@ async function sgCoreToggle(el){
   }
 
   // 3) 开启且需要参数：先弹窗，取消则恢复未选中
+  SG_CORE_EFF[id] = el.dataset.eff || '';
   const cfg = await sgRuleConfigModal(id, type, name);
   if(cfg === null){ el.checked = false; return; }
   el.disabled = true;
+  const eff = cfg.__eff || '';
+  delete cfg.__eff;
   const fd = new FormData();
   fd.append('config', JSON.stringify(cfg));
   fd.append('enabled', '1');
+  fd.append('effective_from', eff);
   let j;
   try{
     j = await post(`/api/rules/${id}/config`, fd);
@@ -1012,6 +1036,8 @@ async function sgCoreToggle(el){
   if(_sgFailed(j)){ el.checked = false; return; }
   el.checked = true;
   SG_CORE_CFG[id] = cfg;                    // 记住本次参数，下次打开弹窗可回填
+  SG_CORE_EFF[id] = eff;
+  el.dataset.eff = eff;
   toast('已开启「' + name + '」');
 }
 
@@ -1061,6 +1087,19 @@ function sgRuleConfigModal(id, type, name){
            + '<input type="date" id="sgCmEnd" style="width:48%;">'
            + '</div></div>';
     }
+    // 生效时间范围（按发票开票日期）：不限 / 最近 90 天 / 指定起始日
+    const savedEff = SG_CORE_EFF[id] || '';
+    ctrl += '<div style="margin-top:16px;border-top:1px solid var(--border-light);padding-top:12px;">'
+         + '<label class="muted" style="display:block;margin-bottom:6px;">规则生效时间范围（按发票开票日期）</label>'
+         + '<select id="sgCmEffMode" style="width:100%;">'
+         + '<option value="none">不限（所有历史发票都校验）</option>'
+         + '<option value="recent90">最近 90 天</option>'
+         + '<option value="custom">指定起始日</option>'
+         + '</select>'
+         + '<input type="date" id="sgCmEffDate" style="margin-top:8px;width:100%;display:none;">'
+         + '<div class="muted" style="font-size:12px;margin-top:6px;line-height:1.7;">'
+         + '早于起始日的发票不套用本规则；保存后默认只对之后导入的发票生效，历史发票不会被改判。</div>'
+         + '</div>';
     m.innerHTML = '<h2 style="font-size:16px;margin-bottom:6px;">配置「' + _escHtml(name) + '」</h2>'
       + '<p class="muted" style="margin-bottom:12px;">开关将在保存后开启；取消则保持关闭。</p>'
       + '<div>' + ctrl + '</div>'
@@ -1070,9 +1109,29 @@ function sgRuleConfigModal(id, type, name){
     openModal();
 
     const done = v=>{ closeModal(); resolve(v); };
+    // 生效范围控件：初始化 + 取值
+    const effSel = m.querySelector('#sgCmEffMode');
+    const effDate = m.querySelector('#sgCmEffDate');
+    if(savedEff){ effSel.value = 'custom'; effDate.value = savedEff; effDate.style.display = ''; }
+    effSel.onchange = ()=>{ effDate.style.display = effSel.value === 'custom' ? '' : 'none'; };
+    const effValue = ()=>{
+      if(effSel.value === 'recent90'){
+        const d = new Date(Date.now() - 90 * 86400000);
+        return d.toISOString().slice(0, 10);
+      }
+      if(effSel.value === 'custom') return (effDate.value || '').trim();
+      return '';
+    };
+    const doneWith = v=>{
+      const eff = effValue();
+      if(effSel.value === 'custom' && !eff){ toast('请选择生效起始日', false); return; }
+      v.__eff = eff;
+      done(v);
+    };
     const modeSel = m.querySelector('#sgCmMode');
     if(modeSel){
-      modeSel.value = (saved.mode === 'days' || saved.mode === 'year' || saved.mode === 'custom') ? saved.mode : 'period';
+      // 默认「本年度」：跨期默认生效，但不使用过严的「报销期间内」口径
+      modeSel.value = (saved.mode === 'days' || saved.mode === 'period' || saved.mode === 'custom') ? saved.mode : 'year';
       sgCmToggleCustomRange();
       if(saved.mode === 'custom'){
         const s = m.querySelector('#sgCmStart'), e = m.querySelector('#sgCmEnd');
@@ -1132,19 +1191,19 @@ function sgRuleConfigModal(id, type, name){
     m.querySelector('#sgCmOk').onclick = ()=>{
       if(modeSel){
         const mode = modeSel.value;
-        if(mode === 'days'){ done({mode:'days', days:90}); return; }
+        if(mode === 'days'){ doneWith({mode:'days', days:90}); return; }
         if(mode === 'custom'){
           const s = (m.querySelector('#sgCmStart').value || '').trim();
           const e = (m.querySelector('#sgCmEnd').value || '').trim();
           if(!s && !e){ toast('请至少填写起始或终止日期', false); return; }
           if(s && e && s > e){ toast('起始日期不能晚于终止日期', false); return; }
-          done({mode:'custom', start:s, end:e}); return;
+          doneWith({mode:'custom', start:s, end:e}); return;
         }
-        done({mode: mode}); return;
+        doneWith({mode: mode}); return;
       }
       add();
       if(!tags.length){ toast('请至少填写一个标签后再开启', false); return; }
-      done(type === 'buyer_tax_no' ? {tax_nos: tags.slice()} : {words: tags.slice()});
+      doneWith(type === 'buyer_tax_no' ? {tax_nos: tags.slice()} : {words: tags.slice()});
     };
     m.querySelector('#sgCmCancel').onclick = ()=>done(null);
     document.getElementById('modalBg').onclick = ()=>done(null);
@@ -1331,7 +1390,7 @@ function _sgAuditCleanTarget(label){
   // 若清洗后为空（原 label 就是主键），退化为类型名
   return s || '—';
 }
-let sgAuditPage = 1, sgAuditPageSize = 20;
+let sgAuditPage = 1, sgAuditPageSize = savedPageSize();
 const sgAuditState = { loaded:false };
 
 function sgEnsureAudit(){
@@ -1510,6 +1569,7 @@ function sgAuditSizeSel(sel){
   }
   box.style.display = 'none';
   sgAuditPageSize = parseInt(sel.value, 10);
+  rememberPageSize(sgAuditPageSize);
   sgAuditPage = 1;
   sgAuditLoad();
 }
@@ -1521,6 +1581,7 @@ function sgAuditSizeCustom(btn){
   if(!v || v < 1){ toast('请输入大于 0 的条数', false); input.focus(); return; }
   if(v > 1000){ toast('每页最多 1000 条', false); input.focus(); return; }
   sgAuditPageSize = v;
+  rememberPageSize(v);
   sgAuditPage = 1;
   sgAuditLoad();
 }
@@ -1947,7 +2008,7 @@ function _restoreSuccessModal(data){
 /* ===== 回收站与数据管理（模块四） ===== */
 let sgRecycleLoaded = false, sgRecycleItems = [];
 // 分页状态：page_size 支持 20/50/100 或自定义（后端限制 1~1000）
-let sgRecyclePage = 1, sgRecyclePageSize = 20, sgRecyclePages = 1;
+let sgRecyclePage = 1, sgRecyclePageSize = savedPageSize(), sgRecyclePages = 1;
 // 勾选项以 "kind:id" 存储，避免发票与报销单 id 重号串选
 const sgRecycleSelected = new Set();
 
@@ -2029,6 +2090,7 @@ function sgRecyclePageSizeChange(sel){
   }
   wrap.style.display = 'none';
   sgRecyclePageSize = Number(sel.value) || 20;
+  rememberPageSize(sgRecyclePageSize);
   sgRecyclePage = 1;
   sgRecycleLoad();
 }
@@ -2041,6 +2103,7 @@ function sgRecycleCustomSize(trigger){
   if(size > 1000){ toast('每页最多 1000 条', false); input.focus(); return; }
   input.value = String(size);
   sgRecyclePageSize = size;
+  rememberPageSize(size);
   sgRecyclePage = 1;
   sgRecycleLoad();
 }
@@ -2503,8 +2566,9 @@ async function loadLastBackupStatus(){
  * Tab2：附件路径迁移（真实进度） / 清理向导弹窗（Top10 + 回收站）
  * ================================================================ */
 async function migrateUploadPathAsync(){
-  const np = document.getElementById('uploadPathNew').value.trim();
-  if(!np){ toast('请输入新路径', false); return; }
+  const box = document.getElementById('uploadPathNew');
+  const np = (box.dataset.path || '').trim();
+  if(!np){ toast('请先点击「选择目录」选定新目录', false); return; }
   const ok = await confirmDlg(
     `⚠️ 确认迁移全部附件到：\n${np}\n\n` +
     '迁移过程会复制并校验所有附件，旧目录将改名为 uploads_pre_migrate_时间戳 保底。\n' +
@@ -2523,7 +2587,10 @@ async function migrateUploadPathAsync(){
     hideProgressModal();
     if(result.ok){
       toast('✅ ' + result.message);
-      document.getElementById('uploadPathNew').value='';
+      box.dataset.path = '';
+      box.textContent = '未选择新目录';
+      const mb = document.getElementById('btnMigrate');
+      if(mb) mb.disabled = true;
       loadUploadPath(); refreshStorageCard();
     }else toast(result.message || '迁移失败', false);
   }catch(e){ hideProgressModal(); toast('迁移失败：' + e.message, false); }
@@ -2814,6 +2881,67 @@ async function importHandover(input){
   else toast((d && d.message) || '导入失败', false);
 }
 
+// ===== 原生目录选择（桌面窗口走 pywebview 桥；浏览器回退 HTTP 接口） =====
+async function pickNativeFolder(){
+  try{
+    const api = window.pywebview && window.pywebview.api;
+    if(api && api.select_folder){
+      const p = await api.select_folder();
+      return (p || '').trim();
+    }
+  }catch(e){}
+  try{
+    const r = await fetch('/api/storage/pick-folder', {method:'POST'}).then(x=>x.json());
+    if(r && r.ok) return r.path || '';
+    toast((r && r.message) || '无法打开目录选择框', false);
+  }catch(e){ toast('无法打开目录选择框：' + e.message, false); }
+  return '';
+}
+// 选择附件迁移目标目录（不再手填路径）
+async function pickUploadDir(){
+  const p = await pickNativeFolder();
+  if(!p) return;
+  const box = document.getElementById('uploadPathNew');
+  box.textContent = p;
+  box.dataset.path = p;
+  const btn = document.getElementById('btnMigrate');
+  if(btn) btn.disabled = false;
+}
+
+// ===== 导出文件保存位置 =====
+async function loadExportPath(){
+  if(!document.getElementById('exportPathNow')) return;
+  try{
+    const r = await fetch('/api/export/settings').then(x=>x.json());
+    const d = r.data || r;
+    document.getElementById('exportPathNow').textContent = (d.path || '—') + (d.is_custom ? '' : '（自动）');
+  }catch(e){}
+}
+async function exportPickDir(){
+  try{
+    const path = await pickNativeFolder();
+    if(!path) return;
+    const d = await TaskLock.run('正在设置导出位置…', async ()=>{
+      const fd = new FormData();
+      fd.append('path', path);
+      return await fetch('/api/export/settings', {method:'POST', body:fd}).then(x=>x.json());
+    });
+    if(d && d.ok){ toast('✅ 导出位置已更新'); loadExportPath(); }
+    else toast((d && d.message) || '设置失败', false);
+  }catch(e){ toast('设置失败：' + e.message, false); }
+}
+async function exportResetDir(){
+  const ok = await confirmDlg('恢复为自动选择？\n\n系统将优先使用 D 盘等非系统盘，都不存在时才回到系统盘文档目录。');
+  if(!ok) return;
+  try{
+    const fd = new FormData();
+    fd.append('path', '');
+    const d = await fetch('/api/export/settings', {method:'POST', body:fd}).then(x=>x.json());
+    if(d && d.ok){ toast('✅ 已恢复自动选择'); loadExportPath(); }
+    else toast((d && d.message) || '设置失败', false);
+  }catch(e){ toast('设置失败：' + e.message, false); }
+}
+
 // ===== 附件存储路径迁移（P2-4） =====
 async function loadUploadPath(){
   if(!document.getElementById('uploadPathNow')) return;   // 仅「系统与安全」分区需要
@@ -2824,8 +2952,9 @@ async function loadUploadPath(){
   }catch(e){}
 }
 async function migrateUploadPath(){
-  const np = document.getElementById('uploadPathNew').value.trim();
-  if(!np){ toast('请输入新路径', false); return; }
+  const box = document.getElementById('uploadPathNew');
+  const np = (box.dataset.path || '').trim();
+  if(!np){ toast('请先选择新目录', false); return; }
   const ok = await confirmDlg(`确认把全部附件迁移到：\n${np}\n\n迁移过程会复制并校验所有附件，旧目录将改名保底。`);
   if(!ok) return;
   const d = await TaskLock.run('正在迁移附件目录…', async ()=>{
@@ -2837,7 +2966,10 @@ async function migrateUploadPath(){
   });
   if(d && d.ok){
     toast('✅ ' + d.message);
-    document.getElementById('uploadPathNew').value='';
+    box.dataset.path='';
+    box.textContent='未选择新目录';
+    const mb2 = document.getElementById('btnMigrate');
+    if(mb2) mb2.disabled = true;
     loadUploadPath(); refreshStorageCard();
   }else toast((d && d.message) || '迁移失败', false);
 }
@@ -2998,6 +3130,7 @@ document.addEventListener('DOMContentLoaded', function(){
 loadLicense();
 {% if u.role == 'admin' %}
 loadUploadPath();
+loadExportPath();
 {% endif %}
 </script>
 {% endblock %}

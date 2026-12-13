@@ -321,7 +321,9 @@ body.readonly-mode .nav-user button{opacity:.45;cursor:not-allowed;pointer-event
      class="{% if request.url.path.startswith('/report') %}active{% endif %}{% if not ro and not lic.features.report %} nav-locked{% endif %}"
      {% if not ro and not lic.features.report %}data-locked-feature="report" data-locked-name="差异报告" title="基础版及以上可用"{% endif %}>差异报告{% if not ro and not lic.features.report %}<span class="lock-tag">👑</span>{% endif %}</a>
   {% endif %}
+  {% if u.role != 'employee' %}
   <a href="/settings/rules" {% if request.url.path.startswith('/settings') %}class="active"{% endif %}>系统设置</a>
+  {% endif %}
   <a href="/plans" {% if request.url.path.startswith('/plans') %}class="active"{% endif %}>升级 / 授权</a>
   <a href="/demo/play" target="_blank" {% if request.url.path.startswith('/demo') %}class="active"{% endif %} title="90 秒自动演示，看懂系统能拦下什么" style="margin-left:auto;">🎬 示例</a>
   <a href="/help" {% if request.url.path.startswith('/help') %}class="active"{% endif %} title="帮助与支持">❓ 帮助</a>
@@ -391,6 +393,11 @@ body.readonly-mode .nav-user button{opacity:.45;cursor:not-allowed;pointer-event
 .export-card .ec-row{display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:12px;color:#64748b}
 .export-card .ec-ok{color:#16a34a}
 .export-card .ec-no{color:#dc2626}
+.export-card .ec-saved{display:none;margin-top:8px;padding-top:8px;border-top:1px solid #e2e8f0}
+.export-card .ec-path{font-size:12px;line-height:1.5;color:#334155;word-break:break-all}
+.export-card .ec-actions{display:flex;gap:6px;margin-top:8px}
+.export-card .ec-btn{flex:1;height:28px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;border-radius:6px;font-size:12px;cursor:pointer}
+.export-card .ec-btn.primary{background:#4f46e5;border-color:#4f46e5;color:#fff}
 </style>
 <div class="export-card" id="exportCard" role="status" aria-live="polite">
   <div class="ec-head">
@@ -399,6 +406,13 @@ body.readonly-mode .nav-user button{opacity:.45;cursor:not-allowed;pointer-event
   </div>
   <div class="ec-track"><div class="ec-bar" id="exportBar"></div></div>
   <div class="ec-row"><span id="exportMsg">准备中…</span><span id="exportPct">0%</span></div>
+  <div class="ec-saved" id="exportSaved">
+    <div class="ec-path" id="exportPath"></div>
+    <div class="ec-actions">
+      <button class="ec-btn primary" type="button" id="exportReveal">打开文件夹</button>
+      <button class="ec-btn" type="button" onclick="ExportProgress.hide()">关闭</button>
+    </div>
+  </div>
 </div>
 <div class="busy-bg" id="busyBg">
   <div class="busy-card">
@@ -805,6 +819,9 @@ window.ExportProgress = {
     bar.style.background=''; bar.classList.remove('indet'); bar.style.width='0%';
     document.getElementById('exportPct').textContent='0%';
     const m=document.getElementById('exportMsg'); m.className=''; m.textContent='准备中…';
+    document.getElementById('exportSaved').style.display='none';
+    document.getElementById('exportPath').textContent='';
+    this._savedPath=''; clearTimeout(this._hideTimer);
   },
   _set(pct, msg){
     const bar=document.getElementById('exportBar');
@@ -840,25 +857,49 @@ window.ExportProgress = {
   },
   _finish(result){
     const m = document.getElementById('exportMsg');
-    m.className = 'ec-ok'; m.textContent = '✅ 导出完成，开始下载…';
-    if(result && result.download_url){
+    document.getElementById('exportPct').textContent = '100%';
+    const saved = (result && result.saved_path) || '';
+    if(saved){
+      m.className = 'ec-ok';
+      m.textContent = '✅ 已导出：' + (result.filename || '文件');
+      document.getElementById('exportPath').textContent = '保存位置：' + (result.folder || saved);
+      document.getElementById('exportSaved').style.display = 'block';
+      this._savedPath = saved;
+    } else {
+      m.className = 'ec-ok';
+      m.textContent = '✅ 导出完成';
+    }
+    // 桌面窗口内不触发浏览器下载（无提示且与已保存文件重复）；普通浏览器保留自动下载
+    if(!window.pywebview && result && result.download_url){
       const a = document.createElement('a');
       a.href = result.download_url; a.download = result.filename || '';
       document.body.appendChild(a); a.click(); a.remove();
     }
-    setTimeout(() => this.hide(), 1400);
+    clearTimeout(this._hideTimer);
+    this._hideTimer = setTimeout(() => this.hide(), 20000);
   },
   _fail(txt){
     clearInterval(this._timer); this._timer = null;
+    clearTimeout(this._hideTimer);
     const bar = document.getElementById('exportBar');
     bar.style.width = '100%'; bar.style.background = '#dc2626';
     const m = document.getElementById('exportMsg');
     m.className = 'ec-no'; m.textContent = '❌ ' + (txt || '导出失败');
     if(window.toast) toast(txt || '导出失败', false);
-    setTimeout(() => this.hide(), 2600);
+    this._hideTimer = setTimeout(() => this.hide(), 4000);
   },
-  hide(){ const c=document.getElementById('exportCard'); if(c) c.classList.remove('show'); }
+  hide(){ clearTimeout(this._hideTimer); const c=document.getElementById('exportCard'); if(c) c.classList.remove('show'); }
 };
+document.getElementById('exportReveal').addEventListener('click', async function(){
+  const p = ExportProgress._savedPath;
+  if(!p) return;
+  const fd = new FormData(); fd.append('path', p);
+  try{
+    const r = await fetch('/api/export/reveal', {method:'POST', body:fd});
+    const j = await r.json();
+    if(!j.ok && window.toast) toast(j.message || '打开文件夹失败', false);
+  }catch(e){ if(window.toast) toast('打开文件夹失败', false); }
+});
 async function post(url, data, opts){
   // 兼容多种入参：FormData / 表单元素 / 普通对象 / 空，避免 new FormData({}) 抛 TypeError
   let fd;
@@ -1457,13 +1498,39 @@ function pagerGo(param, page){
   u.searchParams.set(param, page);
   location.href = u.toString();
 }
+// 每页条数偏好（全站共用）：记住用户上次选择，刷新/重新进入页面时沿用
+function savedPageSize(def){
+  try{
+    const v = parseInt(localStorage.getItem('fapiao_pager_size') || '', 10);
+    if(v >= 1 && v <= 1000) return v;
+  }catch(e){}
+  return def || 20;
+}
+function rememberPageSize(v){
+  const n = parseInt(v, 10);
+  if(!(n >= 1 && n <= 1000)) return;
+  try{ localStorage.setItem('fapiao_pager_size', String(n)); }catch(e){}
+}
 // 切换每页条数：重置所有页码参数（避免旧页码超出新页数）
 function pagerSize(v){
   const u = new URL(location.href);
   u.searchParams.set('page_size', v);
   ['page','dpage','rpage','ipage','apage','xpage'].forEach(p=>u.searchParams.delete(p));
+  rememberPageSize(v);
   location.href = u.toString();
 }
+// 服务端渲染的分页：URL 未显式带 page_size 时，按上次选择补齐（AJAX 分页自行处理）
+(function restorePagerSize(){
+  try{
+    const v = parseInt(localStorage.getItem('fapiao_pager_size') || '', 10);
+    if(!v || v < 1 || v > 1000) return;
+    const u = new URL(location.href);
+    if(u.searchParams.has('page_size')) return;
+    if(!document.querySelector('.pager[data-pager="server"]')) return;
+    u.searchParams.set('page_size', v);
+    location.replace(u.toString());
+  }catch(e){}
+})();
 // 下拉选择：选中「自定义」时展开输入框，选中预设值则直接切换
 function pagerSizeSel(sel){
   const wrap = sel.closest('.pager');

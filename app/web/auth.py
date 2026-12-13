@@ -6,11 +6,13 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse,
                                StreamingResponse)
 
+from app.infra.logger import get_logger
 from app.service import (auth_service, exchange_service, license_service,
                          storage_service)
 from app.web.pages import templates
 
 auth = APIRouter(tags=["auth"])
+logger = get_logger(__name__)
 
 
 def _err(message: str, status: int = 400) -> JSONResponse:
@@ -386,7 +388,15 @@ async def api_exchange_import(file: UploadFile = File(...)):
 # ---------------------------------------------------------------- 附件目录迁移
 @auth.post("/api/storage/pick-folder")
 async def api_pick_folder():
-    folder = await run_in_threadpool(storage_service.pick_folder)
+    # 异常必须转成 JSON：否则返回纯文本 500，前端 JSON 解析会报
+    # "Unexpected token 'l', \"Internal S\"... is not valid JSON"
+    try:
+        folder = await run_in_threadpool(storage_service.pick_folder)
+    except storage_service.StorageError as e:
+        return _err(str(e))
+    except Exception as e:                                  # 兜底：任何原生弹窗异常
+        logger.warning("打开目录选择框异常: %s", e)
+        return _err("无法打开系统目录选择框")
     if not folder:
         return _err("未选择目录")
     return JSONResponse({"ok": True, "path": folder})

@@ -1,7 +1,10 @@
 """UI 层 - JSON API 路由。只做参数接收与结果返回，不含业务规则（§2 职责铁律）。"""
 import json
+import os
 import re
 import secrets
+import subprocess
+import sys
 import uuid
 import zipfile
 from pathlib import Path
@@ -13,14 +16,14 @@ from fastapi.responses import (FileResponse, JSONResponse, Response,
                                StreamingResponse)
 from starlette.background import BackgroundTask
 
-from app.config import settings
+from app.config import FROZEN, settings
 from app.service import (audit_service, auth_service, backup_service,
                          category_service, handover_service, invoice_service,
                          license_service, match_service, recycle_service,
                          reimburse_service, rematch_task_service,
                          report_service)
 from app.service.mapping_service import mapping_service
-from app.service.template_service import template_service
+from app.service.template_service import TemplateError, template_service
 from app.domain.states import InvalidTransition
 from app.infra.filestore import SUPPORTED_TYPES
 from app.infra.logger import get_logger
@@ -413,7 +416,11 @@ async def create_template(name: str = Form(...),
         rc = json.loads(rules_config)
     except json.JSONDecodeError:
         return {"ok": False, "message": "fields_config / rules_config 必须是合法 JSON"}
-    return _j(template_service.create(name, fc, rc, description))
+    try:
+        return _j(template_service.create(name, fc, rc, description))
+    except TemplateError as e:
+        # 锚点缺失属于用户可修正的输入问题，返回业务提示而不是 500
+        return {"ok": False, "message": str(e)}
 
 
 @api.put("/reimburses/templates/{template_id}")
@@ -430,7 +437,10 @@ async def update_template(template_id: int,
             rc = json.loads(rules_config)
     except json.JSONDecodeError:
         return {"ok": False, "message": "fields_config / rules_config 必须是合法 JSON"}
-    return _j(template_service.update(template_id, name, description, fc, rc))
+    try:
+        return _j(template_service.update(template_id, name, description, fc, rc))
+    except TemplateError as e:
+        return {"ok": False, "message": str(e)}
 
 
 @api.post("/reimburses/templates/{template_id}/copy")
@@ -886,6 +896,101 @@ _DOWNLOAD_DIR = settings.data_dir / "downloads"
 _DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
+_EXPORT_DIR_KV = "export_dir"
+
+
+def _is_fixed_drive(root: Path) -> bool:
+    """Windows 下只认本地固定磁盘（排除 U 盘/光驱/网络盘）。"""
+    if not sys.platform.startswith("win"):
+        return True
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(str(root)) == 3
+    except Exception:
+        return False
+
+
+def _prepare_folder(root: Path) -> Path:
+    folder = root / "发票报销核对助手" / "导出"
+    folder.mkdir(parents=True, exist_ok=True)
+    probe = folder / ".write_probe"
+    probe.write_bytes(b"ok")
+    probe.unlink()
+    return folder
+
+
+def _default_export_dir() -> Path:
+    """默认导出位置：优先 D 盘，其次其它非系统固定盘；都没有才回退系统盘文档。
+
+    系统盘（通常是 C:）上写文件容易被安全软件拦截，所以尽量不用。
+    """
+    if FROZEN and sys.platform.startswith("win"):
+        sys_drive = os.environ.get("SystemDrive", "C:").upper()
+        letters = ["D"] + [c for c in "EFGHIJKLMNOPQRSTUVWXYZ" if c != "D"]
+        for letter in letters:
+            root = Path(f"{letter}:\\")
+            if sys_drive.startswith(letter + ":"):
+                continue
+            try:
+                if not root.exists() or not _is_fixed_drive(root):
+                    continue
+                return _prepare_folder(root)
+            except Exception:
+                continue
+    docs = Path.home() / "Documents"
+    if FROZEN and docs.is_dir():
+        return docs / "发票报销核对助手" / "导出"
+    return settings.data_dir / "exports"
+
+
+def _saved_export_dir() -> str:
+    try:
+        from app.repository import db
+        from app.repository.repos import kv_repo
+        with db.tx() as conn:
+            return kv_repo.get(conn, _EXPORT_DIR_KV, "") or ""
+    except Exception:
+        return ""
+
+
+def _export_dir() -> Path:
+    """导出文件落到用户可见目录，桌面端才能「看见」导出结果。
+
+    - 用户自定义过：用自定义目录
+    - 打包运行（真实用户）：优先 D 盘等非系统盘，回落文档
+    - 源码/测试：数据目录\\exports（不污染真实磁盘，且随测试临时目录隔离）
+    """
+    saved = _saved_export_dir()
+    if saved:
+        return Path(saved)
+    return _default_export_dir()
+
+
+def _unique_target(folder: Path, filename: str) -> Path:
+    """同名文件不覆盖：追加 (2)(3)…"""
+    target = folder / filename
+    if not target.exists():
+        return target
+    stem, suffix = target.stem, target.suffix
+    n = 2
+    while (folder / f"{stem}({n}){suffix}").exists():
+        n += 1
+    return folder / f"{stem}({n}){suffix}"
+
+
+def _save_visible_copy(filename: str, data: bytes):
+    """另存一份到可见导出目录；失败返回 None（不阻断导出本身）。"""
+    try:
+        folder = _export_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = _unique_target(folder, filename)
+        path.write_bytes(data)
+        return path
+    except Exception as exc:
+        logger.warning("导出文件另存到可见目录失败：%s", exc)
+        return None
+
+
 def _submit_download_task(kind: str, builder):
     """builder(on_progress) -> (filename: str, data: bytes)。落盘后返回 task_id。"""
     def runner(on_progress=None):
@@ -894,9 +999,82 @@ def _submit_download_task(kind: str, builder):
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "export.bin"
         fpath = _DOWNLOAD_DIR / f"{token}_{safe}"
         fpath.write_bytes(data)
+        saved = _save_visible_copy(filename, data)
         return {"filename": filename, "size": len(data),
-                "download_url": f"/api/downloads/{token}"}
+                "download_url": f"/api/downloads/{token}",
+                "saved_path": str(saved or ""),
+                "folder": str(saved.parent) if saved else ""}
     return task_service.create_task(kind, runner)
+
+
+@api.get("/export/settings")
+def get_export_settings():
+    """当前导出位置 + 默认位置（默认自动挑非系统盘）。"""
+    current = _export_dir()
+    return _j({"ok": True, "path": str(current),
+               "default_path": str(_default_export_dir()),
+               "is_custom": bool(_saved_export_dir())})
+
+
+@api.post("/export/settings")
+def set_export_settings(request: Request, path: str = Form("")):
+    """设置导出目录；传空字符串表示恢复自动（优先非系统盘）。"""
+    user = getattr(request.state, "user", None) or {}
+    if user.get("role") != "admin":
+        return JSONResponse(status_code=403,
+                            content={"ok": False, "code": "FORBIDDEN",
+                                     "message": "仅管理员可修改导出位置"})
+    from app.repository import db
+    from app.repository.repos import kv_repo
+    raw = (path or "").strip().strip('"')
+    if not raw:
+        with db.tx() as conn:
+            kv_repo.delete(conn, _EXPORT_DIR_KV)
+        return _j({"ok": True, "path": str(_export_dir()), "is_custom": False})
+    target = Path(raw)
+    if not target.is_absolute():
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "message": "请输入绝对路径"})
+    try:
+        folder = _prepare_folder(target)
+    except Exception as exc:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "message": f"目录不可写：{exc}"})
+    with db.tx() as conn:
+        kv_repo.set(conn, _EXPORT_DIR_KV, str(folder))
+    return _j({"ok": True, "path": str(folder), "is_custom": True})
+
+
+@api.post("/export/reveal")
+def reveal_export_file(path: str = Form("")):
+    """在资源管理器里定位导出文件（只允许打开导出目录内的路径）。"""
+    try:
+        root = _export_dir().resolve()
+        target = Path(path or "").resolve()
+    except Exception:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "message": "路径无效"})
+    if root != target and root not in target.parents:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "message": "路径不在导出目录内"})
+    try:
+        if target.is_file():
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["explorer", "/select,", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target.parent)])
+            return _j({"ok": True, "opened": str(target), "kind": "file"})
+        folder = target if target.is_dir() else root
+        folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform.startswith("win"):
+            os.startfile(str(folder))
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+        return _j({"ok": True, "opened": str(folder), "kind": "folder"})
+    except Exception as exc:
+        logger.warning("打开导出目录失败：%s", exc)
+        return JSONResponse(status_code=500,
+                            content={"ok": False, "message": f"打开失败：{exc}"})
 
 
 @api.get("/downloads/{token}")
@@ -1216,8 +1394,13 @@ async def reorder_rules(ids: str = Form("")):
 
 @api.post("/rules/{rule_id}/config")
 async def configure_rule(rule_id: int, config: str = Form("{}"),
-                         enabled: str = Form("1")):
-    """核心规则弹窗配置：写入参数（税号/敏感词标签、跨期模式）并同步开关状态。"""
+                         enabled: str = Form("1"),
+                         effective_from: str = Form("")):
+    """核心规则弹窗配置：写入参数（税号/敏感词标签、跨期模式）并同步开关状态。
+
+    effective_from：生效起始日（YYYY-MM-DD，空 = 不限），按发票开票日期判断，
+    早于该日期的发票不套用本规则。
+    """
     from datetime import date
     from app.domain.rules_engine import TAG_CONFIG_KEYS
     from app.repository import db
@@ -1228,6 +1411,12 @@ async def configure_rule(rule_id: int, config: str = Form("{}"),
             raise ValueError
     except (json.JSONDecodeError, ValueError):
         return {"ok": False, "message": "config 必须是合法 JSON"}
+    eff = (effective_from or "").strip()
+    if eff:
+        try:
+            date.fromisoformat(eff)
+        except ValueError:
+            return {"ok": False, "message": "生效起始日格式应为 YYYY-MM-DD"}
     with db.tx() as conn:
         rule = rule_repo.get(conn, rule_id)
         if rule is None:
@@ -1250,7 +1439,7 @@ async def configure_rule(rule_id: int, config: str = Form("{}"),
             except (TypeError, ValueError):
                 return {"ok": False, "message": "金额必须是数字"}
         elif rt == "cross_period":
-            mode = cfg.get("mode") or "period"
+            mode = cfg.get("mode") or "year"
             if mode not in ("period", "year", "days", "custom"):
                 return {"ok": False, "message": "跨期模式不合法"}
             if mode == "days":
@@ -1274,8 +1463,10 @@ async def configure_rule(rule_id: int, config: str = Form("{}"),
                 cfg = {"mode": "custom", "start": start or None, "end": end or None}
         rule["config"] = cfg
         rule["enabled"] = enabled == "1"
+        rule["effective_from"] = eff
         rule_repo.update(conn, rule_id, rule)
-    return _j({"id": rule_id, "enabled": rule["enabled"], "config": cfg})
+    return _j({"id": rule_id, "enabled": rule["enabled"], "config": cfg,
+               "effective_from": eff})
 
 
 @api.post("/rules/{rule_id}/toggle")

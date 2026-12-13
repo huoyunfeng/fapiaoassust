@@ -65,6 +65,7 @@ RULE_DDL = """CREATE TABLE IF NOT EXISTS rule (
     tags         TEXT NOT NULL DEFAULT '[]',
     is_core      INTEGER NOT NULL DEFAULT 0,
     enabled      INTEGER NOT NULL DEFAULT 1,
+    effective_from TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 """
@@ -559,6 +560,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type)")
 
+    # 1a1d. 规则生效起始日：旧库补充列（空 = 不限，按发票开票日期判断）
+    rcols = {r[1] for r in conn.execute("PRAGMA table_info(rule)").fetchall()}
+    if "effective_from" not in rcols:
+        conn.execute("ALTER TABLE rule ADD COLUMN effective_from TEXT NOT NULL DEFAULT ''")
+        logger.info("迁移: rule 表新增列 effective_from")
+
     # 1a1d. 分类决策乐观锁：旧库补充 version 列（并发修改防护）
     for table in ("invoice_category", "reimburse_category"):
         tcols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -639,14 +646,15 @@ CORE_RULES = [
     ("税号白名单", "buyer_tax_no", {"tax_nos": []}, 1),
     ("拦截红冲", "red_flush", {}, 2),
     ("拦截敏感词", "sensitive_words", {"words": []}, 3),
-    ("限制跨期", "cross_period", {}, 4),
+    ("限制跨期", "cross_period", {"mode": "year"}, 4),
 ]
 
 
 def _migrate_rule(conn: sqlite3.Connection) -> None:
     """rule 表升级（幂等）：
     1. 旧库 CHECK 约束不含新类型 -> 重建表并补齐 scope/action/tags/is_core；
-    2. 写入 4 条核心规则（默认关闭，由设置页开关控制，优先级 1~4）。
+    2. 写入 4 条核心规则（默认开启，优先级 1~4）；未配置条件的规则本身不生效，
+       即“默认打开 + 空条件=不拦截”，用户可在设置页单独关闭。
     """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rule'").fetchone()
@@ -684,7 +692,7 @@ def _migrate_rule(conn: sqlite3.Connection) -> None:
             """INSERT INTO rule
                (name, rule_type, scope, action, priority, stop_on_fail,
                 config, tags, is_core, enabled)
-               VALUES (?, ?, 'invoice', 'block', ?, 0, ?, '[]', 1, 0)""",
+               VALUES (?, ?, 'invoice', 'block', ?, 0, ?, '[]', 1, 1)""",
             (name, rule_type, priority, json.dumps(cfg, ensure_ascii=False)),
         )
         logger.info("迁移: 插入核心规则 %s", name)

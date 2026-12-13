@@ -237,7 +237,21 @@ class TestCRoleMatrix:
         assert "ADM-SECRET" not in html
 
     def test_employee_cannot_open_team_settings(self, emp_client):
-        r = emp_client.get("/settings/team", follow_redirects=False)
+        # 员工只允许仪表盘与我的发票：任何设置页一律 403，且导航不暴露入口
+        for path in ("/settings/team", "/settings/rules",
+                     "/settings/categories", "/settings/security"):
+            r = emp_client.get(path, follow_redirects=False)
+            assert r.status_code == 403, path
+            assert "无权限" in r.text
+        home = emp_client.get("/")
+        assert "系统设置" not in home.text
+
+    def test_finance_team_settings_redirects_to_rules(self, env, monkeypatch):
+        monkeypatch.setattr(settings, "dev_mode", True)
+        from app.service import auth_service
+        auth_service.create_user("fin2", "Fin@123456", "finance", "财务丙")
+        c = _client(monkeypatch, "fin2", "Fin@123456")
+        r = c.get("/settings/team", follow_redirects=False)
         assert r.status_code in (302, 303, 307)
         assert "/settings/rules" in r.headers["location"]
 
@@ -844,6 +858,17 @@ class TestLReport:
         assert r.status_code == 200
         assert r.content[:2] == b"PK"
 
+    def test_duplicate_rows_backfill_invoice_no(self, client):
+        """重复发票的真实号码不落列（历史实现），差异报告必须回填，不能显示「无号」。"""
+        from app.repository import db
+        iid = sup.seed_raw_invoice("", status="DUPLICATE", total="44.00")
+        with db.tx() as conn:
+            conn.execute("UPDATE invoice SET raw_json=? WHERE id=?",
+                         ('{"dup_invoice_no": "26117000001195225730"}', iid))
+        d = client.get("/api/report/data").json()["data"]
+        row = next(x for x in d["duplicates"] if x["id"] == iid)
+        assert row["invoice_no"] == "26117000001195225730"
+
     def test_quick_fix_missing_everything(self, client):
         r = client.post("/api/report/quick-fix", data={}).json()
         assert r["data"]["ok"] is False
@@ -1068,6 +1093,24 @@ class TestQBackupStorage:
         r = client.post("/api/tasks/migrate", json={"new_path": ""}).json()
         assert r["data"]["ok"] is False
 
+    def test_pick_folder_error_returns_json(self, client, monkeypatch):
+        """原生目录框不可用（打包版无 tkinter）时必须返回 JSON 错误。
+
+        历史缺陷：异常直接冒泡成纯文本 500，前端 JSON 解析报
+        "Unexpected token 'l', "Internal S"... is not valid JSON"。
+        """
+        from app.service import storage_service
+
+        def _boom():
+            raise storage_service.StorageError("当前环境无法打开目录选择框")
+
+        monkeypatch.setattr(storage_service, "pick_folder", _boom)
+        r = client.post("/api/storage/pick-folder")
+        assert r.status_code == 400
+        body = r.json()
+        assert body["ok"] is False
+        assert "目录选择框" in body["message"]
+
     def test_task_clean_requires_selection(self, client):
         r = client.post("/api/tasks/clean-selected", json={}).json()
         assert r["data"]["ok"] is False
@@ -1122,6 +1165,15 @@ class TestQAsyncExport:
         assert r.status_code == 200 and r.content[:2] == b"PK"
         # 一次性下载：取走即删，二次获取必须 404
         assert client.get(du).status_code == 404
+        # 同时落一份到可见导出目录，前端据此显示「保存位置」并支持打开文件夹
+        saved = t["result"]["saved_path"]
+        assert saved and os.path.isfile(saved)
+        assert t["result"]["folder"] == os.path.dirname(saved)
+
+    def test_reveal_rejects_path_outside_export_dir(self, client):
+        r = client.post("/api/export/reveal", data={"path": "C:\\Windows\\notepad.exe"})
+        assert r.status_code == 400
+        assert r.json()["ok"] is False
 
     def test_invoices_async_selected(self, client):
         sup.manual_invoice(client, no="AE-2", total="20.00")
@@ -1151,6 +1203,50 @@ class TestQAsyncExport:
 
     def test_export_task_unknown_is_404(self, client):
         assert client.get("/api/export-task/does-not-exist").status_code == 404
+
+
+class TestQ2ExportLocation:
+    """导出目录：默认非系统盘、可自定义、仅管理员可改。
+
+    真实用户导出到系统盘容易被安全软件拦截，因此默认优先 D 盘等
+    非系统固定盘，并允许在「系统与安全」里手动指定。
+    """
+
+    def test_default_is_auto(self, client):
+        d = client.get("/api/export/settings").json()["data"]
+        assert d["is_custom"] is False
+        # 源码/测试环境落在数据目录 exports，不污染真实磁盘
+        assert d["path"].replace("\\", "/").endswith("exports")
+
+    def test_admin_can_set_and_reset(self, client, tmp_path):
+        target = tmp_path / "Ddrive"
+        d = client.post("/api/export/settings", data={"path": str(target)}).json()["data"]
+        assert d["ok"] and d["is_custom"] is True
+        assert d["path"] == str(target / "发票报销核对助手" / "导出")
+        assert os.path.isdir(d["path"])
+
+        # 导出的可见副本必须落到自定义目录
+        sup.manual_invoice(client, no="AE-8", total="8.00")
+        task_id = client.post("/api/invoices/export").json()["data"]["task_id"]
+        task = TestQAsyncExport._poll(client, task_id)
+        assert task["result"]["folder"] == d["path"]
+        assert task["result"]["saved_path"].startswith(d["path"])
+
+        # 空字符串 = 恢复自动
+        r = client.post("/api/export/settings", data={"path": ""}).json()["data"]
+        assert r["is_custom"] is False
+
+    def test_relative_path_rejected(self, client):
+        r = client.post("/api/export/settings", data={"path": "relative/dir"})
+        assert r.status_code == 400 and r.json()["ok"] is False
+
+    def test_non_admin_cannot_set(self, env, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings, "dev_mode", True)
+        from app.service import auth_service
+        auth_service.create_user("emp2", "Emp@123456", "employee", "员工乙")
+        c = _client(monkeypatch, "emp2", "Emp@123456")
+        r = c.post("/api/export/settings", data={"path": str(tmp_path / "x")})
+        assert r.status_code == 403
 
 
 # =====================================================================

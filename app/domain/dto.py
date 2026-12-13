@@ -129,3 +129,5 @@ class RuleDTO:
     tags: list = field(default_factory=list)
     is_core: bool = False
     enabled: bool = True
+    # 生效起始日（按发票开票日期判断）：空 = 不限；开票日期早于该日期的发票不套用本规则
+    effective_from: str = ""

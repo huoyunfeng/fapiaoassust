@@ -506,9 +506,13 @@ def migrate_upload_dir(new_path: str,
         return {"ok": False, "message": "新路径不能位于当前附件目录内部"}
     except ValueError:
         pass
-    if target.exists():
-        return {"ok": False,
-                "message": "目标目录已存在，请选择一个尚未创建的目录（避免覆盖已有文件）"}
+    target_preexisting = target.exists()
+    if target_preexisting:
+        if not target.is_dir():
+            return {"ok": False, "message": "目标路径已存在且不是文件夹"}
+        if any(target.iterdir()):
+            return {"ok": False,
+                    "message": "目标文件夹非空，请选择空文件夹避免覆盖已有附件"}
 
     # 磁盘空间预检
     usage = storage_usage()
@@ -532,7 +536,7 @@ def migrate_upload_dir(new_path: str,
     try:
         # ① 复制到新目录
         _cb(2, "开始复制附件…")
-        target.mkdir(parents=True, exist_ok=False)
+        target.mkdir(parents=True, exist_ok=True)
         n_copied = 0
         total_src = usage["files"] or 0
         last_reported_pct = 2
@@ -581,7 +585,16 @@ def migrate_upload_dir(new_path: str,
             if n_rewritten:
                 _rewrite_source_paths(target, src)
             if target.exists():
-                shutil.rmtree(target, ignore_errors=True)
+                if target_preexisting:
+                    # 原生目录选择框选中的空目录本身也属于用户路径：回滚只清掉
+                    # 本次复制的内容，保留该空目录，不把它一并删除。
+                    for child in target.iterdir():
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(target, ignore_errors=True)
             if old_backup.exists() and not src.exists():
                 _rename_with_retry(old_backup, src)
             cfg = load_persisted_config()

@@ -53,7 +53,7 @@ def pick_folder() -> str:
         return folder or ""
     except Exception as e:
         logger.warning("打开目录选择框失败: %s", e)
-        raise StorageError("无法打开系统目录选择框，请在输入框中手动填写绝对路径")
+        raise StorageError("当前环境无法打开目录选择框，请在桌面窗口中使用「选择目录」")
 
 
 def _ensure_empty_dir(path: Path) -> None:

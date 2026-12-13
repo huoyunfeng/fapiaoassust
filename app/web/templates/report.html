@@ -228,7 +228,7 @@ tr.row-out{opacity:0;transform:translateX(24px);transition:opacity .3s,transform
           <h2 id="detailTitle">匹配明细 <span class="muted" id="detailFilterHint"></span></h2>
           <div class="rp-ops">
             <input class="rp-search" id="qInput" placeholder="搜索发票号 / 报销单号 / 提交人 / 差异说明"
-                   oninput="onSearchInput()">
+                   oninput="onSearchInput(this)">
             <button class="btn btn-outline btn-sm" onclick="toggleColPanel()">列设置</button>
             {% if lic.features.export or ro %}
             <button class="btn btn-sm allow-readonly" id="exportBtn" onclick="exportExcel()">导出 Excel</button>
@@ -409,16 +409,29 @@ function loadCols(){
   }catch(e){ return new Set(); }
 }
 
+// 每页条数偏好：记住上次选择，刷新后沿用（URL 显式指定 dsize/rsize/... 时以 URL 为准）
+const SAVED_PAGE_SIZE = (()=>{
+  try{
+    const v = parseInt(localStorage.getItem('fapiao_pager_size') || '', 10);
+    return (v >= 1 && v <= 1000) ? v : 0;
+  }catch(e){ return 0; }
+})();
+const QS = new URL(location.href).searchParams;
+function initPageSize(key, param){
+  const fromServer = (INIT.pagers && INIT.pagers[key] && INIT.pagers[key].page_size) || 20;
+  return QS.has(param) ? fromServer : (SAVED_PAGE_SIZE || fromServer);
+}
+
 // 全页唯一状态源
 const S = {
   view: INIT.filter === 'pending' ? 'pending' : INIT.filter === 'active' ? 'active' : 'all',
   q: INIT.q || '',
   size: {
-    dpage:(INIT.pagers&&INIT.pagers.dpage.page_size)||20,
-    rpage:(INIT.pagers&&INIT.pagers.rpage.page_size)||20,
-    ipage:(INIT.pagers&&INIT.pagers.ipage.page_size)||20,
-    apage:(INIT.pagers&&INIT.pagers.apage.page_size)||20,
-    xpage:(INIT.pagers&&INIT.pagers.xpage.page_size)||20
+    dpage: initPageSize('dpage', 'dsize'),
+    rpage: initPageSize('rpage', 'rsize'),
+    ipage: initPageSize('ipage', 'isize'),
+    apage: initPageSize('apage', 'asize'),
+    xpage: initPageSize('xpage', 'xsize')
   },
   pages: {dpage:1, rpage:1, ipage:1, apage:1, xpage:1},
   data: INIT,
@@ -1000,6 +1013,8 @@ function gotoPage(param, page){ S.pages[param] = page; loadData(); }
 function changePageSize(param, v){
   S.size[param] = parseInt(v, 10) || 20;
   S.pages[param] = 1;
+  // 记住本次选择，刷新后沿用（差异报告是 AJAX 分页，不写 URL 参数）
+  try{ localStorage.setItem('fapiao_pager_size', String(S.size[param])); }catch(e){}
   loadData();
 }
 

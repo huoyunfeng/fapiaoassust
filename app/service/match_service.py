@@ -132,7 +132,8 @@ def _load_rules(conn) -> List[RuleDTO]:
                     action=r.get("action") or "block",
                     priority=r["priority"], stop_on_fail=bool(r["stop_on_fail"]),
                     config=r["config"], tags=r.get("tags") or [],
-                    is_core=bool(r.get("is_core")), enabled=bool(r["enabled"]))
+                    is_core=bool(r.get("is_core")), enabled=bool(r["enabled"]),
+                    effective_from=r.get("effective_from") or "")
             for r in rule_repo.list_enabled(conn)]
 
 

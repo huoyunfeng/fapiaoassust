@@ -11,7 +11,8 @@ from app.repository import db
 from app.repository.repos import (category_dict_repo, category_repo, invoice_repo,
                                   match_repo, reimburse_category_repo, reimburse_repo)
 
-from app.service.invoice_service import _raw_json, resolve_categories  # 复用解析与统一分类口径
+from app.service.invoice_service import (_backfill_dup_fields, _raw_json,
+                                         resolve_categories)  # 复用解析与统一分类口径
 
 
 def build_report(owner_user_id: int = None) -> dict:
@@ -57,9 +58,12 @@ def build_report(owner_user_id: int = None) -> dict:
     for i in abnormal:
         i["raw"] = _raw_json(i)
         i["reason"] = _issue_reason(i)
+        _backfill_dup_fields(i)
     for i in duplicates:
         i["raw"] = _raw_json(i)
         i["reason"] = "重复"
+        # DUPLICATE 记录为避免撞唯一约束未把号码落列，真实号在 raw 里，展示前回填
+        _backfill_dup_fields(i)
 
     unmatched_reimburses = [r for r in all_reimburses if r["id"] not in occupied]
     # 未匹配发票 = NORMAL 且无有效匹配（MATCHED/CONFIRMED）的发票

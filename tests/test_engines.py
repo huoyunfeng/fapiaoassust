@@ -274,6 +274,32 @@ class TestRules:
         # r1 失败且短路 -> r2 不执行
         assert len(issues) == 1
 
+    def test_effective_from_skips_older_invoices(self):
+        """生效起始日按开票日期判断：早于该日的发票不套用规则，之后正常校验。"""
+        rule = RuleDTO(name="白名单", rule_type="buyer_tax_no",
+                       effective_from="2026-01-01",
+                       config={"tax_nos": ["91110000AAAA"]})
+        old = InvoiceDTO(buyer_tax_no="OTHER", invoice_date="2025-12-31")
+        new = InvoiceDTO(buyer_tax_no="OTHER", invoice_date="2026-01-02")
+        assert RuleEngine().validate(old, [rule]) == []
+        assert any(i.code == "BUYER_TAX_NO_NOT_ALLOWED"
+                   for i in RuleEngine().validate(new, [rule]))
+
+    def test_effective_from_skips_cross_period(self):
+        """跨期规则同样受生效起始日约束（匹配阶段校验）。"""
+        rule = RuleDTO(name="跨期", rule_type="cross_period",
+                       effective_from="2026-02-01",
+                       config={"mode": "period"})
+        reb = ReimburseDTO(reimburse_no="BX", amount=Decimal("100"),
+                           period_start="2026-03-01", period_end="2026-03-31")
+        old = InvoiceDTO(invoice_no="A", invoice_date="2026-01-15",
+                         total_amount=Decimal("100"))
+        new = InvoiceDTO(invoice_no="B", invoice_date="2026-02-15",
+                         total_amount=Decimal("100"))
+        assert RuleEngine().validate_pair(old, reb, [rule]) == []
+        assert any(i.code == "CROSS_PERIOD"
+                   for i in RuleEngine().validate_pair(new, reb, [rule]))
+
     # ---- 6.2 后端执行逻辑 ----
     def test_seller_blacklist_beats_tax_whitelist(self):
         """黑白名单冲突：命中销方黑名单时即便税号白名单通过也强制阻断。"""
@@ -317,13 +343,24 @@ class TestRules:
         assert issues[0].message.startswith("该【单张发票】价税合计（6500）超过规则限制（5000）")
 
     def test_cross_period(self):
-        rule = RuleDTO(name="跨期", rule_type="cross_period")
+        # 显式设置为「报销期间内」才校验；空配置视为未设置条件，不拦截
+        rule = RuleDTO(name="跨期", rule_type="cross_period", config={"mode": "period"})
         inv = InvoiceDTO(invoice_date="2026-03-01", total_amount=Decimal("100"))
         reb = ReimburseDTO(period_start="2026-01-01", period_end="2026-01-31")
         issues = RuleEngine().validate_pair(inv, reb, [rule])
         assert any(i.code == "CROSS_PERIOD" for i in issues)
         assert RuleEngine().validate_pair(
             InvoiceDTO(invoice_date="2026-01-15"), reb, [rule]) == []
+        # 未配置 mode：默认按「本年度」校验——跨年发票拦截，同年发票通过
+        from datetime import date as _d
+        blank = RuleDTO(name="跨期", rule_type="cross_period")
+        last_year = InvoiceDTO(invoice_date="2025-06-01",
+                               total_amount=Decimal("100"))
+        this_year = InvoiceDTO(invoice_date=f"{_d.today().year}-06-01",
+                               total_amount=Decimal("100"))
+        assert any(i.code == "CROSS_PERIOD"
+                   for i in RuleEngine().validate(last_year, [blank]))
+        assert RuleEngine().validate(this_year, [blank]) == []
 
     def test_scope_filter(self):
         """作用域生效：报销单作用域的规则不作用于发票。"""

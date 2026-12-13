@@ -180,6 +180,26 @@ def _graceful_exit(backend: Backend, token: str) -> None:
     os._exit(0)
 
 
+class _NativeApi:
+    """暴露给前端的原生能力（pywebview js_api 桥）。
+
+    打包版不包含 tkinter，目录选择必须走 WebView2 主线程的原生对话框；
+    前端通过 window.pywebview.api.select_folder() 调用。
+    """
+
+    def select_folder(self) -> str:
+        try:
+            import webview
+            windows = getattr(webview, "windows", None) or []
+            if not windows:
+                return ""
+            result = windows[0].create_file_dialog(webview.FOLDER_DIALOG)
+            return result[0] if result else ""
+        except Exception as exc:
+            print(f"[warn] 原生目录选择框失败: {exc}")
+            return ""
+
+
 def _run_window(backend: Backend, token: str) -> None:
     url = f"http://{HOST}:{backend.port}/"
     try:
@@ -199,8 +219,18 @@ def _run_window(backend: Backend, token: str) -> None:
         _graceful_exit(backend, token)
         return
 
+    # 调试钩子：设置 FAPIAO_GUI_DEBUG_PORT 时打开 WebView2 远程调试端口，
+    # 供自动化测试直接驱动桌面窗口；不设置则完全不生效。
+    debug_port = os.getenv("FAPIAO_GUI_DEBUG_PORT", "").strip()
+    if debug_port.isdigit():
+        try:
+            webview.settings['REMOTE_DEBUGGING_PORT'] = int(debug_port)
+        except Exception:
+            pass
+
     window = webview.create_window(
-        APP_TITLE, url, width=1280, height=820, min_size=(1024, 720))
+        APP_TITLE, url, width=1280, height=820, min_size=(1024, 720),
+        js_api=_NativeApi())
     # 拦截窗口关闭：先安全关停后台，再结束进程，避免 SQLite 被强杀导致损坏
     window.events.closing += lambda: _graceful_exit(backend, token)
     webview.start()

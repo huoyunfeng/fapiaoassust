@@ -34,7 +34,10 @@ def browser():
     exe = os.environ.get("PW_CHROME_EXE")
     if not exe:
         root = Path(os.environ.get("LOCALAPPDATA", "")) / "ms-playwright"
-        cands = sorted(root.glob("chromium-*/chrome-win/chrome.exe"), reverse=True)
+        cands = sorted(
+            list(root.glob("chromium-*/chrome-win/chrome.exe"))
+            + list(root.glob("chromium-*/chrome-win64/chrome.exe")),
+            reverse=True)
         if not cands:
             pytest.skip("未找到本机 Chromium，可设置 PW_CHROME_EXE")
         exe = str(cands[0])
