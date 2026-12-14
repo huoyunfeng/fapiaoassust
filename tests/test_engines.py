@@ -389,5 +389,27 @@ class TestRules:
         assert find_conflicts(existing, other_scope) == []
 
 
+class TestMultiInvoiceSplit:
+    """一行多票拆分：金额必须与报销单一致，尾差落在最后一行。"""
+
+    def test_remainder_lands_on_last_row(self):
+        from app.infra.excel import split_multi_invoice
+
+        rows = [{"row_index": 2, "amount": "200.00",
+                 "invoice_no": "A,B,C", "reimburse_no": "BX1"}]
+        parts = split_multi_invoice(rows, ",")
+        amounts = [p["amount"] for p in parts]
+        assert amounts == [66.67, 66.67, 66.66], amounts
+        assert round(sum(amounts), 2) == 200.00
+
+    def test_even_split_has_no_remainder(self):
+        from app.infra.excel import split_multi_invoice
+
+        rows = [{"row_index": 3, "amount": "100.00", "invoice_no": "X,Y"}]
+        parts = split_multi_invoice(rows, ",")
+        assert [p["amount"] for p in parts] == [50.0, 50.0]
+        assert all(p["split_type"] == "one_to_many" for p in parts)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

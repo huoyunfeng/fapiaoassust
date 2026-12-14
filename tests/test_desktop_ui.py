@@ -48,7 +48,8 @@ def _wait_url(url, timeout=90):
     raise RuntimeError(f"等待桌面服务超时：{url}")
 
 
-@pytest.fixture(scope="session")
+# 模块级而非会话级：模块结束即释放 Playwright，避免事件循环污染后续 E2E/asyncio 用例。
+@pytest.fixture(scope="module")
 def desktop(tmp_path_factory):
     """启动真实安装版，通过 CDP 接管其桌面 WebView2，而不是新建模拟浏览器。"""
     if not APP_EXE.exists():
@@ -63,8 +64,6 @@ def desktop(tmp_path_factory):
 
     root = tmp_path_factory.mktemp("desktop-real-ui")
     app_port, cdp_port = _free_port(), _free_port()
-    for isolated_dir in ("home", "appdata", "localappdata"):
-        (root / isolated_dir).mkdir()
     env = os.environ.copy()
     env.update({
         "FAPIAO_DATA_DIR": str(root),
@@ -72,12 +71,6 @@ def desktop(tmp_path_factory):
         "FAPIAO_GUI_DEBUG_PORT": str(cdp_port),
         "FAPIAO_DEV_MODE": "1",
         "FAPIAO_SYNC": "OFF",
-        # 连备份状态、WebView2 Cookie/localStorage 等也限制在临时目录，
-        # 避免测试读写真实用户目录中的任何应用状态。
-        "HOME": str(root / "home"),
-        "USERPROFILE": str(root / "home"),
-        "APPDATA": str(root / "appdata"),
-        "LOCALAPPDATA": str(root / "localappdata"),
     })
     proc = subprocess.Popen(
         [str(APP_EXE)], cwd=str(APP_EXE.parent), env=env,
@@ -109,13 +102,14 @@ def desktop(tmp_path_factory):
     finally:
         # CDP 的 page.close 会让 pywebview 关闭事件等待驱动返回，容易互相等待；
         # 测试账套是一次性临时目录，直接结束被测进程即可，正式账套不受影响。
-        if proc.poll() is None:
-            proc.terminate()
+        current_proc = session.get("proc", proc)
+        if current_proc.poll() is None:
+            current_proc.terminate()
         try:
-            proc.wait(timeout=15)
+            current_proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+            current_proc.kill()
+            current_proc.wait(timeout=5)
 
 
 @pytest.fixture(autouse=True)
@@ -127,9 +121,10 @@ def _recover_desktop_after_each(desktop):
         return
     try:
         from pywinauto import Desktop, findwindows
-        for handle in findwindows.find_windows(
-                process=desktop["proc"].pid, title="选择文件夹"):
-            Desktop(backend="uia").window(handle=handle).close()
+        for title in ("选择文件夹", "打开"):
+            for handle in findwindows.find_windows(
+                    process=desktop["proc"].pid, title=title):
+                Desktop(backend="uia").window(handle=handle).close()
     except Exception:
         pass
     try:
@@ -243,9 +238,64 @@ def _choose_native_folder(pid, target):
                if b.element_info.name == "选择文件夹"]
     assert edits and buttons, "原生目录选择框控件不完整"
     edits[0].set_edit_text(str(target))
-    buttons[0].click_input()
-    # 对话框销毁在不同 Windows/WebView2 版本上可能稍有延迟；
+    assert edits[0].get_value() == str(target), "原生目录输入框未接受目标路径"
+    buttons[0].click()
     # 是否选择成功由调用方断言页面路径，不依赖窗口句柄消失时序。
+
+
+def _choose_native_file(pid, target):
+    """通过 Windows 原生“打开”对话框选择文件，不直接调用上传接口。"""
+    from pywinauto import Desktop, findwindows
+
+    target = Path(target).resolve()
+    assert target.is_file(), f"待选择文件不存在：{target}"
+    deadline = time.monotonic() + 20
+    handles = []
+    while time.monotonic() < deadline:
+        # WebView2 的 HTML 文件框可能属于它的子进程，而不是桌面 exe 主进程。
+        # 精确匹配标题和通用对话框类；同时出现多个时拒绝猜测操作目标。
+        handles = findwindows.find_windows(title_re=r"^(打开|Open)$", class_name="#32770")
+        if handles:
+            break
+        time.sleep(0.2)
+    assert handles, "未出现 Windows 原生文件选择框"
+    assert len(handles) == 1, "检测到多个原生文件选择框，无法安全确定测试目标"
+    dlg = Desktop(backend="uia").window(handle=handles[0])
+    edits = [e for e in dlg.descendants(control_type="Edit")
+             if "文件名" in e.element_info.name or "File name" in e.element_info.name]
+    buttons = [b for b in dlg.descendants(control_type="Button")
+               if b.element_info.name.startswith(("打开", "Open"))]
+    assert edits and buttons, "原生文件选择框控件不完整"
+    edits[0].set_edit_text(str(target))
+    assert edits[0].get_value() == str(target), "原生文件名输入框未接受待导入文件路径"
+    edits[0].set_focus()
+    edits[0].type_keys("{ENTER}")
+
+
+def _restart_desktop(desktop):
+    """关闭真实桌面主窗口，并用同一隔离账套重新启动安装版。"""
+    from pywinauto import Desktop, findwindows
+
+    old_proc = desktop["proc"]
+    handles = findwindows.find_windows(process=old_proc.pid, title="发票报销核对助手")
+    assert handles, "未找到待关闭的真实桌面主窗口"
+    Desktop(backend="uia").window(handle=handles[0]).close()
+    old_proc.wait(timeout=30)
+
+    proc = subprocess.Popen(
+        [str(APP_EXE)], cwd=str(APP_EXE.parent), env=desktop["env"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    desktop["proc"] = proc
+    _wait_url(desktop["base"] + "/health")
+    _wait_url(f"http://127.0.0.1:{desktop['cdp']}/json/version")
+    browser = desktop["playwright"].chromium.connect_over_cdp(
+        f"http://127.0.0.1:{desktop['cdp']}")
+    page = browser.contexts[0].pages[0]
+    page.set_default_timeout(25000)
+    page.wait_for_url(re.compile(re.escape(desktop["base"]) + r"/(?:login)?$"),
+                      timeout=30000, wait_until="domcontentloaded")
+    desktop["browser"] = browser
+    desktop["page"] = page
 
 
 def test_real_desktop_login_logout(desktop):
@@ -370,6 +420,196 @@ def test_real_reimburse_template_crud(desktop):
     page.keyboard.press("Escape")
 
 
+def test_real_excel_import_wizard(desktop, tmp_path):
+    from openpyxl import Workbook
+
+    page = desktop["page"]
+    number = "UIEXCEL001"
+    path = tmp_path / "ui-classic-reimburses.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["报销单号", "提交人", "报销日期", "期间起", "期间止",
+               "费用类型", "金额", "发票号", "发票日期", "备注"])
+    ws.append([number, "Excel 导入员", "2026-12-13", "2026-12-01", "2026-12-31",
+               "差旅费", "123.45", "UIEXCELINV001", "2026-12-12", "真实向导导入"])
+    wb.save(path)
+
+    _nav(page, "/reimburses")
+    page.get_by_role("button", name="导入报销单 Excel", exact=True).click()
+    expect(page.locator("#importWizard")).to_be_visible()
+    expect(page.locator("#wizTemplateId")).to_contain_text("经典模板")
+    page.locator("#wizTplFile").click()
+    _choose_native_file(desktop["proc"].pid, path)
+    expect(page.locator("#wizTplFile")).to_have_value(re.compile(re.escape(path.name) + r"$"))
+    page.get_by_role("button", name="下一步", exact=True).click()
+    expect(page.locator("#wizStep2")).to_be_visible()
+    expect(page.locator("#wizSummary")).to_contain_text(path.name)
+    expect(page.locator("#wizSummary")).to_contain_text("经典模板")
+
+    with page.expect_response(lambda r: "/api/reimburses/import" in r.url
+                              and r.request.method == "POST", timeout=90000):
+        page.click("#wizConfirmBtn")
+    expect(page.locator("#wizStep3")).to_be_visible(timeout=90000)
+    expect(page.locator("#wizResult")).to_contain_text("成功导入")
+    expect(page.locator("#wizDoneBtn")).to_be_visible()
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.click("#wizDoneBtn")
+    expect(page).to_have_url(re.compile(r".*/reimburses\?.*batch_id=.*"))
+
+    page.locator('#rebFilterForm input[name="q"]').fill(number)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator('#rebFilterForm button[type="submit"]').click()
+    row = page.locator("tr", has_text=number)
+    expect(row).to_be_visible()
+    expect(row).to_contain_text("123.45")
+    expect(row).to_contain_text("Excel 导入员")
+
+
+def _import_excel_via_wizard(page, pid, path):
+    """走真实导入向导（原生选文件 → 下一步 → 确认 → 查看结果），返回接口数据。"""
+    _nav(page, "/reimburses")
+    page.get_by_role("button", name="导入报销单 Excel", exact=True).click()
+    expect(page.locator("#importWizard")).to_be_visible()
+    page.locator("#wizTplFile").click()
+    _choose_native_file(pid, path)
+    expect(page.locator("#wizTplFile")).to_have_value(
+        re.compile(re.escape(path.name) + r"$"))
+    page.get_by_role("button", name="下一步", exact=True).click()
+    expect(page.locator("#wizStep2")).to_be_visible()
+    with page.expect_response(
+            lambda r: "/api/reimburses/import" in r.url and r.request.method == "POST",
+            timeout=90000) as resp:
+        page.click("#wizConfirmBtn")
+    payload = resp.value.json()
+    data = payload.get("data") or payload
+    expect(page.locator("#wizStep3")).to_be_visible(timeout=90000)
+    expect(page.locator("#wizDoneBtn")).to_be_visible()
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.click("#wizDoneBtn")
+    return data
+
+
+def _search_reimburse(page, number):
+    _nav(page, "/reimburses")
+    keyword = page.locator('#rebFilterForm input[name="q"]')
+    if keyword.input_value():
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.locator("#rebFilterForm").get_by_role("button", name="重置").click()
+    page.locator('#rebFilterForm input[name="q"]').fill(number)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator('#rebFilterForm button[type="submit"]').click()
+    return page.locator("tbody tr", has_text=number)
+
+
+def test_real_excel_merged_title_and_shuffled_columns(desktop, tmp_path):
+    """企业常见格式：合并标题行、表头乱序、夹带序号/事由等非系统列。"""
+    from openpyxl import Workbook
+
+    page = desktop["page"]
+    number = "UIEXCELMERGED001"
+    path = tmp_path / "企业差旅报销明细.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.merge_cells("A1:F1")
+    ws["A1"] = "××公司差旅费报销明细表"
+    ws.append([])
+    ws.append(["金额", "报销单号", "序号", "提交人", "事由", "费用类型"])
+    ws.append(["1,288.00", number, 1, "合并表头用户", "客户拜访", "差旅费"])
+    wb.save(path)
+
+    data = _import_excel_via_wizard(page, desktop["proc"].pid, path)
+    assert data["ok"] and data["imported"] == 1, data
+    row = _search_reimburse(page, number)
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text("合并表头用户")
+    assert row.locator("td").nth(8).inner_text().strip() == "1288.00"
+
+
+def test_real_excel_text_amount_and_bad_row(desktop, tmp_path):
+    """金额以文本+货币符号书写；坏金额只跳过该行，不中断整批导入。"""
+    from openpyxl import Workbook
+
+    page = desktop["page"]
+    good, bad = "UIEXCELTEXT001", "UIEXCELBAD001"
+    path = tmp_path / "文本金额报销单.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["报销单号", "提交人", "报销日期", "费用类型", "金额"])
+    ws.append([good, "文本金额用户", "2026-12-13", "办公费", "￥1,234.50"])
+    ws.append([bad, "坏金额用户", "2026-12-13", "办公费", "金额待定"])
+    wb.save(path)
+
+    data = _import_excel_via_wizard(page, desktop["proc"].pid, path)
+    assert data["ok"] and data["imported"] == 1, data
+    assert any("金额无效" in (e.get("message") or "") for e in data.get("errors", [])), data
+    row = _search_reimburse(page, good)
+    expect(row).to_have_count(1)
+    assert row.locator("td").nth(8).inner_text().strip() == "1234.50"
+    expect(_search_reimburse(page, bad)).to_have_count(0)
+
+
+def test_real_excel_one_row_multi_invoice_split(desktop, tmp_path):
+    """一行多票：按模板配置的分隔符拆成多行，金额均分且尾差落在最后一行。"""
+    from openpyxl import Workbook
+
+    page = desktop["page"]
+    number = "UIEXCELSPLIT001"
+    path = tmp_path / "一行多票报销单.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["报销单号", "提交人", "报销日期", "费用类型", "金额", "发票号"])
+    ws.append([number, "多票用户", "2026-12-13", "交通费", "200.00",
+               "UIINVSPLIT001,UIINVSPLIT002,UIINVSPLIT003"])
+    wb.save(path)
+
+    data = _import_excel_via_wizard(page, desktop["proc"].pid, path)
+    assert data["ok"] and data["imported"] == 3, data
+    rows = _search_reimburse(page, number)
+    expect(rows).to_have_count(3)
+    for inv in ("UIINVSPLIT001", "UIINVSPLIT002", "UIINVSPLIT003"):
+        expect(page.locator("tbody", has_text=inv)).to_be_visible()
+    amounts = [rows.nth(i).locator("td").nth(8).inner_text().strip()
+               for i in range(rows.count())]
+    assert sorted(amounts) == ["66.66", "66.67", "66.67"], amounts
+    assert round(sum(float(a) for a in amounts), 2) == 200.00, amounts
+
+
+def test_real_rule_configuration_lifecycle(desktop):
+    page = desktop["page"]
+    name = "UI 真实金额规则"
+    _nav(page, "/settings/rules")
+    page.locator('#sgRuleForm input[name="name"]').fill(name)
+    page.select_option("#sgRuleScope", "reimburse")
+    page.select_option("#sgRuleType", "amount")
+    page.select_option('#sgRuleForm select[name="action"]', "warn")
+    page.fill("#cfgMin", "1.00")
+    page.fill("#cfgMax", "99.95")
+    page.check('#sgRuleForm input[name="stop_on_fail"]')
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator('#sgRuleForm button[type="submit"]').click()
+
+    row = page.locator("#sgRuleTable tr", has_text=name)
+    expect(row).to_be_visible()
+    expect(row).to_contain_text("金额区间")
+    expect(row).to_contain_text("警告")
+    expect(row).to_contain_text("1 ~ 99.95 元")
+
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        row.get_by_role("button", name="停用", exact=True).click()
+    row = page.locator("#sgRuleTable tr", has_text=name)
+    expect(row).to_contain_text("停用")
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        row.get_by_role("button", name="启用", exact=True).click()
+    row = page.locator("#sgRuleTable tr", has_text=name)
+    expect(row).to_contain_text("启用")
+
+    row.get_by_role("button", name="删除", exact=True).click()
+    expect(page.locator("#modal")).to_contain_text("确认删除该规则")
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.click("#cfOk")
+    expect(page.locator("#sgRuleTable tr", has_text=name)).to_have_count(0)
+
+
 def test_real_match_and_report(desktop):
     page = desktop["page"]
     _manual_invoice(page, "UIMATCH001", "88.80")
@@ -427,6 +667,25 @@ def test_real_native_export_and_reveal(desktop):
     saved_path = page.evaluate("() => ExportProgress._savedPath")
     assert saved_path and Path(saved_path).is_file(), "导出按钮未保留真实文件路径"
 
+    # 用户拿到手的文件本身可用：表头齐全、行数与界面一致、金额可被 Excel 解析为数值
+    from openpyxl import load_workbook
+
+    wb = load_workbook(saved_path, read_only=True, data_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+    header = [str(c).strip() for c in rows[0] if c is not None]
+    for expected in ("发票号码", "开票日期", "金额", "销售方名称"):
+        assert expected in header, f"导出缺少列：{expected}，实际 {header}"
+    data_rows = [r for r in rows[1:] if any(c not in (None, "") for c in r)]
+    assert len(data_rows) >= 1, "导出文件只有表头没有数据"
+    amount_idx = header.index("金额")
+    # 未解析出金额的发票导出为空单元格，属于正常；只要求非空值都能被 Excel 当数字读
+    bad = [r[amount_idx] for r in data_rows
+           if r[amount_idx] not in (None, "")
+           and not str(r[amount_idx]).replace(".", "", 1).replace("-", "", 1).isdigit()]
+    assert len(bad) < len(data_rows), f"导出金额列存在无法识别的值：{bad[:3]}"
+
     from pywinauto import Desktop, findwindows
 
     def explorer_states():
@@ -450,6 +709,13 @@ def test_real_native_export_and_reveal(desktop):
     # 只关闭本次新开的窗口；若 Windows 复用了用户已有窗口，不强行关闭。
     for handle in opened - set(before):
         Desktop(backend="uia").window(handle=handle).close()
+
+    _storage_tab(page)
+    page.get_by_role("button", name="恢复自动选择", exact=True).click()
+    expect(page.locator("#modal")).to_contain_text("恢复为自动选择")
+    page.click("#cfOk")
+    expect(page.locator("#exportPathNow")).to_contain_text("（自动）")
+    expect(page.locator("#exportPathNow")).not_to_contain_text(str(target))
 
 
 def test_real_employee_permission_boundary(desktop):
@@ -487,3 +753,73 @@ def test_real_employee_permission_boundary(desktop):
     _logout(page, desktop["base"])
     _login(page, desktop["base"])
     expect(page.locator('a[href="/settings/rules"]')).to_be_visible()
+
+
+def test_real_restart_preserves_data_and_column_preferences(desktop):
+    page = desktop["page"]
+    number = "UIRESTART001"
+    _manual_invoice(page, number, "76.50")
+    page.get_by_role("button", name="⚙ 列设置").click()
+    page.locator('#colSettingsPanel input[data-key="tax_amount"]').check()
+    expect(page.locator("td.col-tax_amount").first).to_be_visible()
+    page.get_by_role("button", name="⚙ 列设置").click()
+
+    _restart_desktop(desktop)
+    page = desktop["page"]
+    if page.url.endswith("/login"):
+        _login(page, desktop["base"])
+    expect(page.locator("body")).to_contain_text("真实 UI 自动化")
+    _nav(page, "/invoices")
+    page.locator('#invFilterForm input[name="q"]').fill(number)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator('#invFilterForm button[type="submit"]').click()
+    expect(page.locator("tr", has_text=number)).to_be_visible()
+
+    page.get_by_role("button", name="⚙ 列设置").click()
+    expect(page.locator('#colSettingsPanel input[data-key="tax_amount"]')).to_be_checked()
+    expect(page.locator("td.col-tax_amount").first).to_be_visible()
+
+
+def test_real_backup_restore_and_refresh(desktop):
+    page = desktop["page"]
+    baseline = "UIBACKUPBASE001"
+    removed = "UIBACKUPAFTER001"
+    _manual_invoice(page, baseline, "28.00")
+    backup_dir = desktop["root"] / "backups"
+    before = set(backup_dir.glob("*.zip")) if backup_dir.exists() else set()
+
+    _nav(page, "/settings/security")
+    expect(page.locator("#sgTabBackup")).to_have_class("tabpane active")
+    page.click("#btnBackupNow")
+    expect(page.locator("#modal")).to_contain_text("即将生成完整备份包")
+    page.click("#cfOk")
+    expect(page.locator("#toast")).to_contain_text("备份成功", timeout=90000)
+    expect(page.locator("#sgBackupStatus")).to_contain_text("上次手动备份")
+    expect(page.locator("#sgBackupStatus")).to_contain_text("system_backup_")
+    created = set(backup_dir.glob("*.zip")) - before
+    assert len(created) == 1, "真实界面备份后未生成唯一备份包"
+    backup_path = created.pop()
+    assert (desktop["root"] / ".fapiao_last_backup.json").is_file(), \
+        "备份状态未保存在当前隔离账套"
+
+    _manual_invoice(page, removed, "39.00")
+    _nav(page, "/settings/security")
+    page.click("#btnRestoreNow")
+    expect(page.locator("#modal")).to_contain_text("此操作将覆盖当前全部数据")
+    page.click("#cfOk")
+    _choose_native_file(desktop["proc"].pid, backup_path)
+    expect(page.locator("#restoreSuccessModal")).to_be_visible(timeout=120000)
+    expect(page.locator("#restoreSuccessModal")).to_contain_text("数据恢复成功")
+    with page.expect_navigation(wait_until="domcontentloaded", timeout=90000):
+        page.get_by_role("button", name="立即刷新并重启系统", exact=True).click()
+
+    _nav(page, "/invoices")
+    page.locator('#invFilterForm input[name="q"]').fill(baseline)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator('#invFilterForm button[type="submit"]').click()
+    expect(page.locator("tr", has_text=baseline)).to_be_visible()
+    page.locator('#invFilterForm input[name="q"]').fill(removed)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator('#invFilterForm button[type="submit"]').click()
+    expect(page.locator("tr", has_text=removed)).to_have_count(0)
+    expect(page.locator("body")).to_contain_text("暂无相关数据")

@@ -11,7 +11,9 @@
 .pl-badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;
   background:#f1f5f9;color:#64748b;margin-left:8px;}
 .pl-badge.on{background:#ecfdf5;color:#047857;}
-.pl-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:20px;}
+/* minmax(0,1fr)：卡片内容（长特性文案）不得撑破三列，否则 125%/150% 缩放下整页横向溢出 */
+.pl-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-top:20px;}
+@media (max-width:1120px){.pl-grid{grid-template-columns:repeat(auto-fit,minmax(260px,1fr));}}
 .pl-card{background:#fff;border:1px solid var(--border);border-radius:14px;padding:24px 22px;
   position:relative;display:flex;flex-direction:column;}
 .pl-card.hl{border-color:var(--primary);box-shadow:0 12px 36px rgba(37,99,235,.14);}
@@ -38,12 +40,13 @@
   background:#e2e8f0;color:#64748b;font-size:10px;font-weight:700;cursor:help;position:relative;
   margin-left:4px;vertical-align:middle;}
 .pl-help .pl-tip{position:absolute;left:50%;bottom:calc(100% + 9px);transform:translateX(-50%) translateY(4px);
-  width:270px;background:#0f172a;color:#e2e8f0;font-size:12px;line-height:1.75;padding:10px 12px;border-radius:8px;
-  opacity:0;visibility:hidden;transition:all .18s;z-index:60;text-align:left;font-weight:400;pointer-events:none;
+  width:270px;max-width:calc(100vw - 32px);background:#0f172a;color:#e2e8f0;font-size:12px;line-height:1.75;padding:10px 12px;border-radius:8px;
+  /* display:none 而非仅 visibility:hidden：隐藏态不参与布局，否则靠右的提示气泡会把整页撑出横向滚动条 */
+  display:none;opacity:0;visibility:hidden;transition:all .18s;z-index:60;text-align:left;font-weight:400;pointer-events:none;
   box-shadow:0 8px 24px rgba(15,23,42,.28);}
 .pl-help .pl-tip::after{content:'';position:absolute;top:100%;left:50%;margin-left:-5px;
   border:5px solid transparent;border-top-color:#0f172a;}
-.pl-help:hover .pl-tip,.pl-help:focus .pl-tip{opacity:1;visibility:visible;transform:translateX(-50%) translateY(0);}
+.pl-help:hover .pl-tip,.pl-help:focus .pl-tip{display:block;opacity:1;visibility:visible;transform:translateX(-50%) translateY(0);}
 /* 价值锚点 Banner */
 .pl-hero{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:20px;
   margin:20px 0 0;padding:18px 24px;border-radius:12px;

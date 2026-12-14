@@ -839,7 +839,8 @@ def _do_backup(on_progress: Optional[Callable[[int, str], None]] = None) -> dict
             logger.warning("清理备份临时目录失败（可忽略）: %s", temp_dir)
 
 
-_LAST_BACKUP_FILE = Path.home() / ".fapiao_last_backup.json"
+# 备份状态跟随账套，而不是写到全局用户目录：便携版和多账套运行时互不干扰。
+_LAST_BACKUP_FILE = settings.data_dir / ".fapiao_last_backup.json"
 
 
 def _record_last_backup(filename: str, md5: str, size_bytes: int) -> None:

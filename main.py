@@ -233,7 +233,11 @@ def _run_window(backend: Backend, token: str) -> None:
         js_api=_NativeApi())
     # 拦截窗口关闭：先安全关停后台，再结束进程，避免 SQLite 被强杀导致损坏
     window.events.closing += lambda: _graceful_exit(backend, token)
-    webview.start()
+    # 列设置等界面偏好保存在 localStorage；按账套持久化 WebView2 数据，
+    # 保证重启后沿用用户设置，也避免便携账套之间互相污染。
+    from app.config import settings as app_settings
+    webview.start(private_mode=False,
+                  storage_path=str(app_settings.data_dir / "webview"))
     _graceful_exit(backend, token)   # 兜底（事件未触发时）
 
 

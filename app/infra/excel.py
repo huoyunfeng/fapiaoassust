@@ -281,16 +281,18 @@ def split_multi_invoice(rows: List[dict], separator: str = ",") -> List[dict]:
                 continue
             amount = r.get("amount")
             try:
-                per = float(amount) / n if amount else None
+                # 先按分四舍五入求每票金额，最后一行用"原额 - 已分配额"吸收尾差，
+                # 否则 200/3 会拆成 66.67×3（合计 200.01，与报销单差一分钱）。
+                per = round(float(amount) / n, 2) if amount else None
             except (TypeError, ValueError):
-                per = amount
+                per = None
             base_row = r.get("row_index", 0)
             for i, p in enumerate(parts):
                 nr = dict(r)
                 nr["invoice_no"] = p
                 nr["row_index"] = base_row + (i + 1) * 0.001
                 if per is not None:
-                    nr["amount"] = round(per, 2) if i < n - 1 else round(
+                    nr["amount"] = per if i < n - 1 else round(
                         float(amount) - per * (n - 1), 2)
                 nr["split_type"] = "one_to_many"
                 nr["_extra"] = dict(r.get("_extra", {}))
