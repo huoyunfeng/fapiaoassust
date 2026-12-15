@@ -106,6 +106,8 @@ def desktop(tmp_path_factory):
             page.fill("#suConfirm", ADMIN)
             page.click("#suBtn")
             expect(page.locator("#rcModal")).to_be_visible()
+            # 应急恢复码只在初始化时展示一次，后续“忘记密码”用例要靠它
+            session["recovery_code"] = page.locator("#rcCode").inner_text().strip()
             page.check("#rcChecked")
             with page.expect_navigation(wait_until="domcontentloaded"):
                 page.click("#rcOk")
@@ -789,6 +791,128 @@ def test_real_employee_permission_boundary(desktop):
     _logout(page, desktop["base"])
     _login(page, desktop["base"])
     expect(page.locator('a[href="/settings/rules"]')).to_be_visible()
+
+
+def test_real_admin_recovery_by_backup_code(desktop):
+    """管理员自助找回：错误码被拒、正确码重置、旧密码失效、登录后强制改密。"""
+    page, base = desktop["page"], desktop["base"]
+    code = desktop["recovery_code"]
+    assert re.fullmatch(r"[A-Z0-9]{4}(?:-[A-Z0-9]{4}){3}", code), f"恢复码格式异常：{code!r}"
+    new_pwd = "Recover@1234"
+
+    # 上一条用例可能停在登录页（失败时也不该拖垮本用例）
+    page.goto(base + "/", wait_until="domcontentloaded")
+    if page.url.endswith("/login"):
+        _login(page, base)
+    _logout(page, base)
+    page.locator('a[href="/forgot-password"]').click()
+    page.wait_for_url("**/forgot-password", wait_until="domcontentloaded")
+
+    # 员工通道：只给指引（联系管理员重置），不提供自助重置入口
+    page.click("#tabEmployee")
+    expect(page.locator("#paneEmployee")).to_be_visible()
+    expect(page.locator("#paneEmployee")).to_contain_text("请联系本单位管理员")
+    expect(page.locator("#paneEmployee")).to_contain_text("重置密码")
+    expect(page.locator("#fpBtn")).to_be_hidden()
+    page.click("#tabAdmin")
+    expect(page.locator("#paneAdmin")).to_be_visible()
+
+    # 两次新密码不一致：前端拦截，不发请求
+    page.fill("#fpUser", "admin")
+    page.fill("#fpCode", "AAAA-AAAA-AAAA-AAAA")
+    page.fill("#fpPwd", new_pwd)
+    page.fill("#fpPwd2", new_pwd + "x")
+    page.click("#fpBtn")
+    expect(page.locator("#fpMsg")).to_contain_text("两次输入的新密码不一致")
+
+    # 错误恢复码：后端拒绝，仍停留在找回页
+    page.fill("#fpPwd2", new_pwd)
+    page.click("#fpBtn")
+    expect(page.locator("#fpMsg")).to_contain_text("应急恢复码不正确")
+    expect(page).to_have_url(re.compile(r".*/forgot-password$"))
+
+    # 正确恢复码：提示成功并自动跳回登录页
+    page.fill("#fpCode", code)
+    page.fill("#fpPwd", new_pwd)
+    page.fill("#fpPwd2", new_pwd)
+    page.click("#fpBtn")
+    expect(page.locator("#fpMsg")).to_contain_text("密码已重置")
+    page.wait_for_url("**/login", timeout=20000, wait_until="domcontentloaded")
+
+    # 旧密码立即失效
+    page.fill("#username", "admin")
+    page.fill("#password", ADMIN)
+    page.click("#loginBtn")
+    expect(page.locator("#loginErr")).to_be_visible()
+    expect(page.locator("#loginErr")).to_contain_text("用户名或密码错误")
+
+    # 新密码可登录，但被强制改密；改回原密码后回到首页
+    page.fill("#username", "admin")
+    page.fill("#password", new_pwd)
+    page.click("#loginBtn")
+    page.wait_for_url(re.compile(r".*/change-password$"), wait_until="domcontentloaded")
+    page.fill("#oldPwd", new_pwd)
+    page.fill("#newPwd", ADMIN)
+    page.fill("#confirmPwd", ADMIN)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.click("#pwdBtn")
+    expect(page).to_have_url(re.compile(re.escape(base) + r"/$"))
+    expect(page.locator("body")).to_contain_text("真实 UI 自动化")
+
+
+def test_real_employee_password_reset_by_admin(desktop):
+    """员工无法自助找回，只能由管理员在团队页重置密码，重置后强制改密。"""
+    page, base = desktop["page"], desktop["base"]
+    user, name = "ui_reset_emp", "UI 重置员工"
+    old_pwd, reset_pwd, final_pwd = "Employee@123", "Reset@12345", "Final@12345"
+    try:
+        page.goto(base + "/", wait_until="domcontentloaded")
+        if page.url.endswith("/login"):
+            _login(page, base)
+        _team_reset_to_admin(page)
+        _create_member(page, user, name, "employee", old_pwd)
+        expect(page.locator("#userRows")).to_contain_text(user)
+
+        # 真实点击该成员行的「重置密码」，在站内弹窗输入新密码
+        row = page.locator("#userRows tr", has_text=user)
+        row.get_by_role("button", name="重置密码", exact=True).click()
+        expect(page.locator("#sgPromptInput")).to_be_visible()
+        page.fill("#sgPromptInput", reset_pwd)
+        page.click("#sgPromptOk")
+        expect(page.locator("#toast")).to_contain_text("密码已重置")
+
+        # 高危操作必须留痕
+        _nav(page, "/settings/security")
+        page.locator(".tab", has_text="审计日志").click()
+        expect(page.locator("#sgAuditTbody")).to_contain_text("重置密码", timeout=30000)
+        expect(page.locator("#sgAuditTbody")).to_contain_text(user)
+
+        # 旧密码失效，新密码登录后被强制改密
+        _logout(page, base)
+        page.fill("#username", user)
+        page.fill("#password", old_pwd)
+        page.click("#loginBtn")
+        expect(page.locator("#loginErr")).to_be_visible()
+
+        page.fill("#username", user)
+        page.fill("#password", reset_pwd)
+        page.click("#loginBtn")
+        page.wait_for_url(re.compile(r".*/change-password$"), wait_until="domcontentloaded")
+        page.fill("#oldPwd", reset_pwd)
+        page.fill("#newPwd", final_pwd)
+        page.fill("#confirmPwd", final_pwd)
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.click("#pwdBtn")
+        # 员工登录后仍然看不到团队管理入口
+        expect(page.locator('a[href="/settings/team"]')).to_have_count(0)
+    finally:
+        if not page.url.endswith("/login"):
+            try:
+                _logout(page, base)
+            except Exception:
+                pass
+        if page.url.endswith("/login"):
+            _login(page, base)
 
 
 def _create_member(page, username, name, role, password):

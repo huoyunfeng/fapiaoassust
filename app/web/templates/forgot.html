@@ -23,8 +23,8 @@
     <div class="fp-title">找回密码</div>
     <div class="fp-sub">管理员可通过应急恢复码自助重置；普通员工请联系管理员。</div>
     <div class="fp-tabs">
-      <div class="fp-tab on" id="tabAdmin" onclick="switchTab('admin')">管理员找回</div>
-      <div class="fp-tab" id="tabEmployee" onclick="switchTab('employee')">员工找回</div>
+      <div class="fp-tab on" id="tabAdmin" onclick="fpSwitchTab('admin')">管理员找回</div>
+      <div class="fp-tab" id="tabEmployee" onclick="fpSwitchTab('employee')">员工找回</div>
     </div>
 
     <div id="paneAdmin">
@@ -53,7 +53,8 @@
   </div>
 </div>
 <script>
-function switchTab(which){
+// 不能叫 switchTab：base.html 底部已有同名全局函数，会把本页的切换覆盖掉
+function fpSwitchTab(which){
   document.getElementById('tabAdmin').classList.toggle('on', which==='admin');
   document.getElementById('tabEmployee').classList.toggle('on', which==='employee');
   document.getElementById('paneAdmin').style.display = which==='admin' ? '' : 'none';

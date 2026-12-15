@@ -684,8 +684,11 @@ class TestIReimburse:
         sup.manual_reimburse(client, no="BX-S2", amount="2.00")
         asc = client.get("/reimburses?range=all&sort=asc").text
         desc = client.get("/reimburses?range=all&sort=desc").text
-        assert asc.index("BX-S1") < asc.index("BX-S2")
-        assert desc.index("BX-S2") < desc.index("BX-S1")
+        # 手动录入按「秒」分批：跨秒的两条会落在不同批次，整表先按批次分组，
+        # 因此绝对先后随录入耗时变化；能稳定断言的是 asc / desc 必须互为倒序。
+        asc_first = "BX-S1" if asc.index("BX-S1") < asc.index("BX-S2") else "BX-S2"
+        desc_first = "BX-S1" if desc.index("BX-S1") < desc.index("BX-S2") else "BX-S2"
+        assert asc_first != desc_first, "sort=asc / sort=desc 未呈现相反的排序"
 
     def test_page_size_and_pager(self, client):
         for i in range(4):
