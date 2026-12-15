@@ -160,7 +160,10 @@ async def api_recover(body: dict):
     except (license_service.LicenseError, auth_service.AuthError) as e:
         return _err(str(e))
     return JSONResponse({"ok": True,
-                         "message": f"已重置为初始密码 {license_service.initial_password()}，请重新登录"})
+                         "message": f"已重置为初始密码 {license_service.initial_password()}，请重新登录",
+                         # 前端用弹窗展示并让用户手动确认/复制，避免倒计时太短没看清
+                         "initial_password": license_service.initial_password(),
+                         "redirect": "/login"})
 
 
 @auth.post("/api/auth/recovery-ack")

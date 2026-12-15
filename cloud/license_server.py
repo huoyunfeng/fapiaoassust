@@ -848,6 +848,27 @@ def reset_order(req: ResetOrderReq, x_admin_token: str = Header(default="")):
     return {"ok": True, "message": "订单已解绑，可在新设备重新激活"}
 
 
+@app.post("/api/reset_rebind")
+def reset_rebind(req: ResetOrderReq, x_admin_token: str = Header(default="")):
+    """客服兜底：只清零「自动换机次数」，保留当前机器码绑定不动。
+
+    适用于客户反复换硬盘/网卡把 2 次自动重绑额度用完的情况；
+    与 reset_order 的区别是不解绑设备、不动子设备。
+    """
+    _admin_guard(x_admin_token)
+    with _LOCK:
+        orders = _load("orders.json", "orders")
+        order = orders.get(req.order_id)
+        if not order:
+            raise HTTPException(404, "订单不存在")
+        old = int(order.get("rebind_count") or 0)
+        order["rebind_count"] = 0
+        order["rebind_reset_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        orders[req.order_id] = order
+        _save("orders.json", "orders", orders)
+    return {"ok": True, "message": f"已重置换机次数（原 {old}/2）"}
+
+
 # ---------------------------------------------------------------- 在线支付（虎皮椒）
 class PayCreateReq(BaseModel):
     plan_type: str = ""
@@ -1390,11 +1411,24 @@ navigator.clipboard.writeText(d.unlock_code).then(()=>showMsg('unlockResult','�
 else{showMsg('unlockResult',d.detail||d.message||'签发失败',false)}})
 .catch(e=>showMsg('unlockResult','请求失败：'+e.message,false))}
 function loadOrders(){fetch('/api/admin/orders',{headers:{'X-Admin-Token':TOKEN}})
-.then(r=>r.json()).then(d=>{if(d.ok){let html='<table><tr><th>订单号</th><th>套餐</th><th>状态</th><th>机器码</th><th>创建时间</th></tr>';
-for(const[o,v]of Object.entries(d.orders||{})){html+=`<tr><td>${o}</td><td>${v.plan||'-'}</td><td>${v.status||'-'}</td><td>${v.machine_code||'-'}</td><td>${v.created_at||'-'}</td></tr>`}
+.then(r=>r.json()).then(d=>{if(d.ok){
+let html='<table><tr><th>订单号</th><th>套餐</th><th>状态</th><th>机器码</th><th>创建时间</th><th>换机次数</th><th style="width:180px">操作</th></tr>';
+for(const[o,v]of Object.entries(d.orders||{})){
+const rb=parseInt(v.rebind_count||0,10);
+html+=`<tr><td>${o}</td><td>${v.plan||'-'}</td><td>${v.status||'-'}</td><td>${v.machine_code||'-'}</td><td>${v.created_at||'-'}</td><td>${rb}/2</td><td><button class="btn btn-danger" style="font-size:12px;padding:5px 10px" onclick="doUnbind('${o}')">解绑</button> <button class="btn" style="font-size:12px;padding:5px 10px;background:#e5e7eb" onclick="doResetRebind('${o}')">重置次数</button></td></tr>`}
 html+='</table>';document.getElementById('ordersTable').innerHTML=html}
 else{showMsg('ordersResult',d.detail||'加载失败',false)}})
 .catch(e=>showMsg('ordersResult','请求失败：'+e.message,false))}
+function adminPost(url,body,okMsg){fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},body:JSON.stringify(body)})
+.then(r=>r.json().then(d=>({ok:r.ok&&d.ok,msg:d.detail||d.message||''})))
+.then(x=>{showMsg('ordersResult',x.ok?okMsg:('操作失败：'+x.msg),x.ok);loadOrders()})
+.catch(e=>showMsg('ordersResult','请求失败：'+e.message,false))}
+function doUnbind(oid){
+if(!confirm('确认解绑订单 '+oid+' ？将清空机器码，并解除该主设备名下所有子设备绑定；子设备需用新邀请码重新绑定。'))return;
+adminPost('/api/reset_order',{order_id:oid},'已解绑 '+oid+'，可在新设备重新激活');}
+function doResetRebind(oid){
+if(!confirm('确认重置订单 '+oid+' 的换机次数？当前机器码保持不变。'))return;
+adminPost('/api/reset_rebind',{order_id:oid},'已重置 '+oid+' 的换机次数');}
 function doBlacklist(enable){const m=document.getElementById('blMachine').value.trim();const r=document.getElementById('blReason').value.trim();
 if(!m){showMsg('blResult','请输入机器码',false);return}
 fetch('/api/blacklist',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN},body:JSON.stringify({machine_code:m,reason:r,enabled:enable})})

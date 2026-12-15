@@ -170,6 +170,9 @@ class TestU1AuthRecovery:
         body = r.json()
         assert r.status_code == 200 and body["ok"] is True
         assert license_service.initial_password() in body["message"]
+        # 前端要手动确认+复制后再跳登录，接口需直接给出初始密码
+        assert body["initial_password"] == license_service.initial_password()
+        assert body["redirect"] == "/login"
         # 初始密码可登录，且强制先改密
         login = anon.post("/api/auth/login", json={
             "username": sup.ADMIN_USER, "password": license_service.initial_password()})

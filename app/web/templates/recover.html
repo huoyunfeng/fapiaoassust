@@ -18,6 +18,14 @@
   font-size:14px;font-weight:600;cursor:pointer;margin-top:8px;}
 .rv-msg{display:none;margin-top:14px;padding:10px 12px;border-radius:8px;font-size:13px;line-height:1.8;}
 .rv-help{margin-top:16px;font-size:12px;color:var(--text-2);line-height:1.9;}
+/* 重置成功：初始密码待用户手动确认（不再倒计时自动跳转） */
+.rv-done{display:none;}
+.rv-done.on{display:block;}
+.rv-ok-title{font-size:15px;font-weight:700;color:#15803d;margin-bottom:8px;}
+.rv-pwd-box{display:flex;align-items:center;gap:10px;padding:14px 16px;margin:14px 0 16px;
+  border:1px dashed var(--border);border-radius:8px;background:#f8fafc;}
+.rv-pwd-box span{flex:1;font-family:ui-monospace,Consolas,monospace;font-size:24px;
+  font-weight:700;letter-spacing:3px;color:#0f172a;}
 </style>
 <div class="rv-wrap">
   <div class="rv-card">
@@ -28,7 +36,7 @@
       <input id="mc" value="{{ machine_code }}" readonly title="本机机器码（只读）">
       <button class="rv-copy" type="button" onclick="copyMc()">复制</button>
     </div>
-    <form onsubmit="return doRecover(event)">
+    <form id="rvForm" onsubmit="return doRecover(event)">
       <div class="rv-field">
         <label>客服提供的解锁码</label>
         <textarea id="unlock" placeholder="粘贴完整解锁码"></textarea>
@@ -36,6 +44,20 @@
       <button class="rv-btn" id="rvBtn" type="submit">验证并重置管理员密码</button>
       <div class="rv-msg" id="rvMsg"></div>
     </form>
+
+    <!-- 重置成功：初始密码停在这里等用户手动确认/复制，不再倒计时自动跳转 -->
+    <div class="rv-done" id="rvDone">
+      <div class="rv-ok-title">✓ 管理员密码已重置</div>
+      <div class="rv-pwd-box">
+        <span id="rvPwd"></span>
+        <button class="rv-copy" type="button" id="rvCopy">复制密码</button>
+      </div>
+      <p class="rv-help" style="margin-top:0;">
+        初始密码仅用于本次登录，登录后系统会强制您设置新密码。<br>
+        请先复制或抄下再离开本页，之后不会再显示。
+      </p>
+      <button class="rv-btn" id="rvGo" type="button">我记住了，去登录</button>
+    </div>
     <div class="rv-help">说明：解锁码与机器码、有效期绑定，换机或过期后无效；重置成功后请立即登录并重新生成应急恢复码。</div>
   </div>
 </div>
@@ -62,11 +84,31 @@ async function doRecover(ev){
       body: JSON.stringify({unlock_code: code})
     });
     const d = await r.json();
-    showMsg(d.message || '操作完成', !!d.ok);
-    if(d.ok){ setTimeout(()=>location.href='/login', 1600); }
+    if(!d.ok){ showMsg(d.message || '解锁失败', false); return false; }
+    // 成功后不自动跳转：初始密码必须让用户看清并手动确认/复制后再去登录
+    showResetResult(d.initial_password || '', d.redirect || '/login');
   }catch(e){ showMsg('网络异常，请稍后重试', false); }
   finally{ btn.disabled = false; btn.textContent = '验证并重置管理员密码'; }
   return false;
+}
+
+/** 就地展示初始密码，等用户手动确认（复制密码会顺便跳登录页）。 */
+function showResetResult(pwd, redirect){
+  document.getElementById('rvForm').style.display = 'none';
+  const done = document.getElementById('rvDone');
+  done.classList.add('on');
+  document.getElementById('rvPwd').textContent = pwd;
+  document.getElementById('rvGo').onclick = ()=>{ location.href = redirect; };
+  document.getElementById('rvCopy').onclick = ()=>{
+    const text = document.getElementById('rvPwd').textContent;
+    const go = ()=>{ location.href = redirect; };
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(()=>{ toast('初始密码已复制'); go(); })
+        .catch(()=>{ toast('复制失败，请手动记下密码', false); });
+    }else{
+      toast('复制失败，请手动记下密码', false);
+    }
+  };
 }
 </script>
 {% endblock %}

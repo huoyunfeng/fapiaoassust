@@ -835,6 +835,12 @@
               <code id="licMachineCode" style="font-size:14px;letter-spacing:1px;background:#f5f7fa;padding:4px 10px;border-radius:4px;">—</code>
               <button class="btn btn-outline btn-sm" onclick="copyMachineCode()">复制</button>
             </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;" id="licOrderRow" hidden>
+              <span class="muted" style="font-size:12px;color:#909399;">订单号</span>
+              <code id="licOrderId" style="font-size:13px;background:#f5f7fa;padding:4px 10px;border-radius:4px;">—</code>
+              <button class="btn btn-outline btn-sm" onclick="copyLicenseOrder()">复制</button>
+              <span class="muted" style="font-size:12px;color:#909399;">换机、续费或找回授权时凭此订单号</span>
+            </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               {% if u.role == 'admin' %}
               <input id="licCodeInput" placeholder="请输入订单号，如 ORD-20261105-001"
@@ -2788,6 +2794,13 @@ async function loadLicense(){
     const q1 = document.getElementById('licQuota'); if(q1) q1.textContent = qTxt || '不限张数';
     const q2 = document.getElementById('licQuota2'); if(q2) q2.textContent = qTxt || '不限张数';
     const mc = document.getElementById('licMachineCode'); if(mc) mc.textContent = d.machine_code || '—';
+    // 订单号：激活后才有值（老授权码未写入 order_id 时整行隐藏）
+    const orow = document.getElementById('licOrderRow');
+    if(orow){
+      const oid = d.order_id || '';
+      orow.hidden = !oid;
+      const el = document.getElementById('licOrderId'); if(el) el.textContent = oid || '—';
+    }
     // 开发者模式标识（两处：标题旁徽章 + 折叠面板黄色横幅）
     const db = document.getElementById('licDevBadge'); if(db) db.style.display = d.dev_mode ? '' : 'none';
     const dh = document.getElementById('licDevHint'); if(dh) dh.style.display = d.dev_mode ? '' : 'none';
@@ -2844,6 +2857,11 @@ async function copyMachineCode(){
   const code = document.getElementById('licMachineCode').textContent;
   try{ await navigator.clipboard.writeText(code); toast('机器码已复制'); }
   catch(e){ prompt('请手动复制机器码：', code); }
+}
+async function copyLicenseOrder(){
+  const code = document.getElementById('licOrderId').textContent;
+  try{ await navigator.clipboard.writeText(code); toast('订单号已复制'); }
+  catch(e){ prompt('请手动复制订单号：', code); }
 }
 async function activateLicense(){
   const code = document.getElementById('licCodeInput').value.trim();

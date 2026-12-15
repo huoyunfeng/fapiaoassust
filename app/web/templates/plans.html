@@ -8,6 +8,14 @@
 .pl-head .sub{font-size:13px;color:var(--text-2);}
 .pl-mc{font-family:ui-monospace,Consolas,monospace;font-size:13px;background:#f8fafc;
   border:1px dashed #cbd5e1;border-radius:8px;padding:8px 12px;color:#0f172a;}
+.pl-oid{cursor:pointer;}
+.pl-oid:hover{border-color:var(--primary);color:var(--primary);}
+/* 重装/换机说明：用户最容易在这里迷路，必须显眼 */
+.pl-oid-tip{margin-top:14px;padding:12px 16px;border-radius:10px;background:#eff6ff;
+  border:1px solid #bfdbfe;color:#1e40af;font-size:13px;line-height:1.9;}
+.pl-oid-tip b{color:#1d4ed8;}
+.pl-oid-tip code{font-family:ui-monospace,Consolas,monospace;background:#fff;padding:1px 6px;
+  border-radius:4px;border:1px solid #dbeafe;}
 .pl-badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;
   background:#f1f5f9;color:#64748b;margin-left:8px;}
 .pl-badge.on{background:#ecfdf5;color:#047857;}
@@ -234,8 +242,25 @@
     <div class="pl-head-right">
       <div class="pl-mc-label">本机机器码（只读）</div>
       <div class="pl-mc" id="mc">{{ license.machine_code }}</div>
+      {% if license.order_id %}
+      <div class="pl-mc-label" style="margin-top:6px;">订单号（点击复制）</div>
+      <div class="pl-mc pl-oid" id="plOrderId" title="点击复制订单号"
+           onclick="copyOrderId()">{{ license.order_id }}</div>
+      {% endif %}
     </div>
   </div>
+
+  {% if license.activated and license.order_id %}
+  <!-- 重装/换机指引：把这行号码的用途讲清楚，避免用户丢授权后只能找客服 -->
+  <div class="pl-oid-tip" id="plOrderTip">
+    <b>💡 重装软件或换电脑了怎么办？</b><br>
+    ① <b>重装本软件</b>（未重装系统）：机器码不变，直接在下方「订单号激活」输入
+    <code id="plOrderTipId">{{ license.order_id }}</code> 即可恢复授权，不消耗换机次数。<br>
+    ② <b>重装系统</b>：机器码会变，但主板/CPU 等核心硬件未变，云端会自动重签授权；
+    同样输入该订单号即可激活（每笔订单自动重绑上限 2 次）。<br>
+    ③ <b>换整机或换主板</b>：核心硬件已变，请把订单号和新的机器码提供给客服解绑后重新激活。
+  </div>
+  {% endif %}
 
   {% if trial == 'expired' %}
   <div class="pl-sec" style="border-left:4px solid #f59e0b;">
@@ -690,6 +715,21 @@ async function manualRefresh(tid){
     if(btn) btn.disabled = false;
     if(pBtn) pBtn.disabled = false;
   }
+}
+/* 已激活订单号：激活后用户才真正关心它（换机、续费、找回都要用） */
+function copyOrderId(){
+  const el = document.getElementById('plOrderId');
+  if(!el) return;
+  const text = el.textContent.trim();
+  const ok = ()=>toast('订单号已复制');
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(ok).catch(()=>toast(text));
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try{ document.execCommand('copy'); ok(); }catch(e){ toast(text); }
+  document.body.removeChild(ta);
 }
 function copyPayOid(){
   if(!payTid){ toast('暂无订单号', false); return; }

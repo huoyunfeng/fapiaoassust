@@ -366,6 +366,8 @@ class TestAuth:
         # 同一授权码重复激活：必须幂等成功，不得延长，也不得报错
         lic.apply_license_code(renewed)
         assert lic.status()["exp"] == old_exp + 365 * 86400
+        # 订单号随授权码落地，激活后页面要能展示（换机/续费要用）
+        assert lic.status()["order_id"] == "O-2"
 
 
 # ---------------------------------------------------------------- 修复回归
