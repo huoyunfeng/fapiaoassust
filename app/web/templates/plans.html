@@ -420,11 +420,6 @@
       <button class="pl-btn ghost" type="button" onclick="syncLicense()">同步授权状态</button>
     </div>
     <div class="pl-invite" id="inviteBox"></div>
-    <div class="pl-row" style="margin-top:14px;">
-      <input id="inviteInput" placeholder="粘贴企业邀请码（子设备绑定用）">
-      <button class="pl-btn" id="bindBtn" type="button" onclick="bindSub()">绑定本机为子设备</button>
-    </div>
-    <div class="pl-msg" id="bindMsg"></div>
   </div>
   {% elif license.role == 'sub' %}
   <div class="pl-sec">
@@ -437,13 +432,23 @@
       <span class="muted" style="font-size:12px;">机器码：{{ license.machine_code }}</span>
     </div>
   </div>
-  {% elif license.activated %}
+  {% else %}
+  <!-- 新设备（免费/基础版）也必须能输入企业邀请码，否则跨设备授权无法落地 -->
   <div class="pl-sec">
-    <h2>同步授权状态</h2>
-    <div class="hint">手动向云端校验一次授权有效性（检查黑名单/换机锁）。</div>
+    <h2>已购买企业版？绑定本机为子设备</h2>
+    <div class="hint">
+      向已购买企业版的主设备索取「企业邀请码」，粘贴到下方并点击绑定，云端会为本机签发一份独立的企业版子授权（企业版共 3 台设备：主设备 1 台 + 子设备 2 台）。
+    </div>
     <div class="pl-row">
+      <input id="inviteInput" placeholder="粘贴企业邀请码（主设备在「多设备授权」中生成）">
+      <button class="pl-btn" id="bindBtn" type="button" onclick="bindSub()">绑定本机为子设备</button>
+    </div>
+    <div class="pl-msg" id="bindMsg"></div>
+    {% if license.activated %}
+    <div class="pl-row" style="margin-top:10px;">
       <button class="pl-btn ghost" type="button" onclick="syncLicense()">同步授权状态</button>
     </div>
+    {% endif %}
   </div>
   {% endif %}
 

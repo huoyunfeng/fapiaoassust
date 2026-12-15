@@ -297,6 +297,21 @@ class TestFreeTrial:
         assert status == 200
         assert "gate-overlay" in html
 
+    def test_free_device_can_enter_enterprise_invite(self, client):
+        """新电脑（免费版）必须有邀请码绑定入口，否则跨设备授权无法落地。"""
+        status, _h, html = client.request("/plans")
+        assert status == 200
+        assert 'id="inviteInput"' in html
+        assert "绑定本机为子设备" in html
+
+    def test_enterprise_master_sees_invite_generation(self, client, env):
+        _activate(env, "enterprise")
+        status, _h, html = client.request("/plans")
+        assert status == 200
+        assert "生成企业邀请码" in html
+        # 主设备不应出现「绑定本机为子设备」，避免把自己的 code 绑成子设备
+        assert 'id="inviteInput"' not in html
+
 
 # ---------------------------------------------------------------- 个人版拦截
 class TestPersonalBlocking:
@@ -452,4 +467,33 @@ class TestSubDeviceReadonlyLock:
         assert status == 200 and data.get("ok")
         status, _h, _html = client.request("/plans")
         assert status == 200
+
+
+class TestAccountAudit:
+    """账号类高危操作必须落审计，否则偷建管理员账号无从追溯。"""
+
+    def test_crud_actions_are_audited(self, env):
+        from app.service import audit_service
+
+        _activate(env, "enterprise")
+        auth = env["auth"]
+        uid = auth.create_user("zhang3", "Zhang@123456", "employee", "张三")
+        auth.set_active(uid, False)
+        auth.set_active(uid, True)
+        auth.set_role(uid, "finance")
+        auth.reset_password(uid, "Zhang@654321")
+
+        rows = audit_service.list_recent(limit=100)["items"]
+        actions = [r["action"] for r in rows]
+        for expected in ("user_create", "user_disable", "user_enable",
+                         "user_role_change", "user_reset_password"):
+            assert expected in actions, actions
+
+        create_row = [r for r in rows if r["action"] == "user_create"][0]
+        assert create_row["target_label"] == "zhang3"
+        assert create_row["new_value"] == "employee"
+        role_row = [r for r in rows if r["action"] == "user_role_change"][0]
+        assert role_row["old_value"] == "员工" and role_row["new_value"] == "财务"
+        assert "重置密码" in [r for r in rows
+                              if r["action"] == "user_reset_password"][0]["detail"]
 

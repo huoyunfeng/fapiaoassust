@@ -192,7 +192,7 @@ def create_user(username: str, password: str, role: str = "employee",
             raise AuthError(
                 f"当前设备席位已满（{used}/{limit}）。"
                 "请停用或删除已有账号释放席位，或升级企业版扩容")
-        return user_repo.insert(conn, {
+        uid = user_repo.insert(conn, {
             "username": name,
             "display_name": (display_name or "").strip() or name,
             "role": role,
@@ -200,6 +200,10 @@ def create_user(username: str, password: str, role: str = "employee",
             "recovery_hash": "",
             "is_active": 1,
         })
+        # 建号属于高危操作：必须留痕，否则被偷建管理员账号将无从追溯
+        audit_service.log(conn, "user_create", "user", uid, name, "", role,
+                          detail=f"创建账号（角色：{ROLE_CN.get(role, role)}）")
+        return uid
 
 
 def authenticate(username: str, password: str) -> dict:
@@ -240,16 +244,26 @@ def set_active(user_id: int, active: bool) -> None:
         if user.get("role") == "admin" and not active and user_repo.count_admins(conn) <= 1:
             raise AuthError("不能停用唯一的管理员账号")
         user_repo.update_fields(conn, user_id, {"is_active": 1 if active else 0})
+        audit_service.log(
+            conn, "user_enable" if active else "user_disable", "user", user_id,
+            user.get("username") or "",
+            "启用" if user.get("is_active") else "停用",
+            "启用" if active else "停用",
+            detail=f"{'启用' if active else '停用'}账号")
 
 
 def reset_password(user_id: int, new_password: str) -> None:
     pwd = _check_password(new_password)
     with db.tx() as conn:
-        if user_repo.get(conn, user_id) is None:
+        user = user_repo.get(conn, user_id)
+        if user is None:
             raise AuthError("账号不存在")
         # 重置密码后强制用户下次改密（防止临时密码被长期使用）
         user_repo.update_fields(conn, user_id, {
             "password_hash": hash_password(pwd), "must_change_pwd": 1})
+        audit_service.log(conn, "user_reset_password", "user", user_id,
+                          user.get("username") or "",
+                          detail="重置密码（该账号下次登录需重新设置）")
 
 
 def change_password(user_id: int, old_password: str, new_password: str) -> dict:
@@ -280,6 +294,10 @@ def set_role(user_id: int, role: str) -> None:
                 and user_repo.count_admins(conn) <= 1:
             raise AuthError("不能降级唯一的管理员账号")
         user_repo.update_fields(conn, user_id, {"role": role})
+        audit_service.log(
+            conn, "user_role_change", "user", user_id, user.get("username") or "",
+            ROLE_CN.get(user.get("role"), user.get("role")), ROLE_CN.get(role, role),
+            detail=f"角色变更：{ROLE_CN.get(user.get('role'), '')} → {ROLE_CN.get(role, '')}")
 
 
 def delete_user(user_id: int, operator: str = None) -> dict:

@@ -735,6 +735,11 @@
               <option value="conflict_invoice">冲突仲裁(以发票为准)</option>
               <option value="conflict_keep">冲突保留差异</option>
               <option value="unmatch">解除匹配</option>
+              <option value="user_create">创建账号</option>
+              <option value="user_disable">停用账号</option>
+              <option value="user_enable">启用账号</option>
+              <option value="user_role_change">变更角色</option>
+              <option value="user_reset_password">重置密码</option>
             </select>
             <span class="sg-sep"></span>
             <input id="sgAuditKw" placeholder="操作人 / 对象 / 说明" style="width:220px;" onkeydown="if(event.key==='Enter')sgAuditSearch()">
@@ -1352,6 +1357,9 @@ const ACTION_CN = {
   // 系统级 / 备份清理
   backup:'数据备份', restore:'恢复数据', attachment_cleanup:'附件清理',
   purge:'彻底删除', delete:'移入回收站',
+  // 账号与权限（防内鬼：建号/停用/改角色/重置密码都要能查）
+  user_create:'创建账号', user_disable:'停用账号', user_enable:'启用账号',
+  user_role_change:'变更角色', user_reset_password:'重置密码',
   // 费用字典
   category_dict_add:'字典新增',category_dict_enable:'字典启用',category_dict_disable:'字典禁用',
   category_dict_merge:'字典合并',category_dict_rename:'字典重命名',

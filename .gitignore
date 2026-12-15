@@ -14,6 +14,9 @@ data/fapiao.db
 # 恢复保底备份与备份 zip 目录，不提交
 data/fapiao.db.bak*
 data/backups/
+# 运行期状态与下载缓存（本机数据，不入库）
+data/.fapiao_last_backup.json
+data/downloads/
 
 # 虚拟环境
 venv/

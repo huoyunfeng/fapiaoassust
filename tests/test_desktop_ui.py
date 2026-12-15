@@ -48,12 +48,24 @@ def _wait_url(url, timeout=90):
     raise RuntimeError(f"等待桌面服务超时：{url}")
 
 
+def _require_interactive_desktop():
+    """锁屏/断连会话无法注入键鼠，原生对话框也就无法驱动：提前给出明确原因。"""
+    try:
+        import win32api
+
+        x, y = win32api.GetCursorPos()
+        win32api.SetCursorPos((x, y))
+    except Exception as exc:  # pragma: no cover - 依赖运行环境
+        pytest.skip(f"桌面会话已锁定或无交互桌面，无法驱动原生窗口：{exc}")
+
+
 # 模块级而非会话级：模块结束即释放 Playwright，避免事件循环污染后续 E2E/asyncio 用例。
 @pytest.fixture(scope="module")
 def desktop(tmp_path_factory):
     """启动真实安装版，通过 CDP 接管其桌面 WebView2，而不是新建模拟浏览器。"""
     if not APP_EXE.exists():
         pytest.skip(f"未找到安装版：{APP_EXE}")
+    _require_interactive_desktop()
     lock = FileLock(str(Path(tempfile.gettempdir()) / "FapiaoAssistant.lock"))
     try:
         lock.acquire(timeout=0)
@@ -121,10 +133,18 @@ def _recover_desktop_after_each(desktop):
         return
     try:
         from pywinauto import Desktop, findwindows
-        for title in ("选择文件夹", "打开"):
-            for handle in findwindows.find_windows(
-                    process=desktop["proc"].pid, title=title):
+        # 文件/目录对话框可能由 WebView2 子进程托管，按主进程找不到时退回按标题识别，
+        # 否则残留对话框会挡住后续用例（尤其“关闭窗口重启”那步）。
+        stale = []
+        for title in ("选择文件夹",):
+            stale += findwindows.find_windows(process=desktop["proc"].pid, title=title)
+            stale += findwindows.find_windows(title=title, class_name="#32770")
+        stale += findwindows.find_windows(title_re=r"^(打开|Open)$", class_name="#32770")
+        for handle in set(stale):
+            try:
                 Desktop(backend="uia").window(handle=handle).close()
+            except Exception:
+                pass
     except Exception:
         pass
     try:
@@ -226,7 +246,10 @@ def _choose_native_folder(pid, target):
     deadline = time.monotonic() + 20
     handles = []
     while time.monotonic() < deadline:
+        # 对话框可能由 WebView2 的子进程托管，先按主进程找，找不到再按标题+通用对话框类找
         handles = findwindows.find_windows(process=pid, title="选择文件夹")
+        if not handles:
+            handles = findwindows.find_windows(title="选择文件夹", class_name="#32770")
         if handles:
             break
         time.sleep(0.2)
@@ -268,6 +291,19 @@ def _choose_native_file(pid, target):
     assert edits and buttons, "原生文件选择框控件不完整"
     edits[0].set_edit_text(str(target))
     assert edits[0].get_value() == str(target), "原生文件名输入框未接受待导入文件路径"
+    # 真实键盘录入（SendInput 才能让 IFileDialog 认可文件名），随后回车确认；
+    # 若对话框仍未关闭，再退回 UIA Invoke（不依赖鼠标坐标）
+    edits[0].set_focus()
+    edits[0].type_keys("{ENTER}")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not findwindows.find_windows(title_re=r"^(打开|Open)$", class_name="#32770"):
+            return
+        time.sleep(0.2)
+    try:
+        buttons[0].invoke()
+    except Exception:
+        pass
     edits[0].set_focus()
     edits[0].type_keys("{ENTER}")
 
@@ -753,6 +789,156 @@ def test_real_employee_permission_boundary(desktop):
     _logout(page, desktop["base"])
     _login(page, desktop["base"])
     expect(page.locator('a[href="/settings/rules"]')).to_be_visible()
+
+
+def _create_member(page, username, name, role, password):
+    """在团队页真实点击「添加成员」并提交表单。"""
+    form = page.locator("#tmAddForm")
+    if "on" not in (form.get_attribute("class") or ""):
+        page.get_by_role("button", name="添加成员", exact=True).click()
+    page.fill("#nUser", username)
+    page.fill("#nName", name)
+    page.select_option("#nRole", role)
+    page.fill("#nPwd", password)
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.click("#createBtn")
+
+
+def _team_reset_to_admin(page):
+    """删除除 admin 外的所有成员，把席位恢复到 1/3。"""
+    _nav(page, "/settings/team")
+    for _ in range(6):
+        rows = page.locator("#userRows tr[data-id]")
+        victim = None
+        for i in range(rows.count()):
+            if rows.nth(i).locator("td").first.inner_text().strip() != "admin":
+                victim = rows.nth(i)
+                break
+        if victim is None:
+            return
+        victim.get_by_role("button", name="删除", exact=True).click()
+        expect(page.locator("#modal")).to_be_visible()
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.click("#cfOk")
+        _nav(page, "/settings/team")
+
+
+def test_real_multi_account_roles_seats_and_audit(desktop):
+    """多账号：财务可见全部数据、员工隔离、席位上限、停用/删除、审计留痕。"""
+    page, base = desktop["page"], desktop["base"]
+    admin_invoice = "UIMULTIROLE001"
+    finance_pwd, employee_pwd = "Finance@1234", "Employee@1234"
+    try:
+        _team_reset_to_admin(page)
+        expect(page.locator(".tm-seat")).to_contain_text("1 / 3")
+
+        _create_member(page, "ui_finance", "UI 财务", "finance", finance_pwd)
+        expect(page.locator("#userRows")).to_contain_text("ui_finance")
+        expect(page.locator("#userRows tr[data-id]")).to_have_count(2)
+
+        _manual_invoice(page, admin_invoice, "66.00")
+
+        # 财务：能看到管理员录入的发票，但进不了团队与权限
+        _logout(page, base)
+        _login(page, base, "ui_finance", finance_pwd)
+        if page.url.endswith("/change-password"):
+            page.fill("#oldPwd", finance_pwd)
+            page.fill("#newPwd", finance_pwd)
+            page.fill("#confirmPwd", finance_pwd)
+            with page.expect_navigation(wait_until="domcontentloaded"):
+                page.click("#pwdBtn")
+        expect(page.locator('a[href="/settings/team"]')).to_have_count(0)
+        _nav(page, "/invoices")
+        page.locator('#invFilterForm input[name="q"]').fill(admin_invoice)
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.locator('#invFilterForm button[type="submit"]').click()
+        expect(page.locator("tr", has_text=admin_invoice)).to_have_count(1)
+        page.goto(base + "/settings/team", wait_until="domcontentloaded")
+        assert not page.url.endswith("/settings/team"), "财务不应进入团队管理页"
+
+        # 管理员建员工 → 3/3 席位满，按钮禁用且接口也拒绝
+        _logout(page, base)
+        _login(page, base)
+        _nav(page, "/settings/team")
+        _create_member(page, "ui_emp_multi", "UI 员工二号", "employee", employee_pwd)
+        expect(page.locator("#userRows tr[data-id]")).to_have_count(3)
+        expect(page.locator(".tm-seat")).to_contain_text("3 / 3")
+        expect(page.locator(".tm-seat")).to_contain_text("席位已满")
+        expect(page.get_by_role("button", name="添加成员", exact=True)).to_be_disabled()
+        overflow = page.evaluate(
+            """async () => {
+                 const r = await fetch('/api/team/users', {
+                   method: 'POST', headers: {'Content-Type': 'application/json'},
+                   body: JSON.stringify({username: 'ui_overflow', display_name: '超编',
+                                         role: 'employee', password: 'Overflow@123'})});
+                 return {status: r.status, body: await r.json()};
+               }""")
+        assert overflow["status"] == 400 or not overflow["body"].get("ok"), overflow
+        assert "席位" in (overflow["body"].get("message") or ""), overflow
+
+        # 员工：看不到管理员的发票
+        _logout(page, base)
+        _login(page, base, "ui_emp_multi", employee_pwd)
+        if page.url.endswith("/change-password"):
+            page.fill("#oldPwd", employee_pwd)
+            page.fill("#newPwd", employee_pwd)
+            page.fill("#confirmPwd", employee_pwd)
+            with page.expect_navigation(wait_until="domcontentloaded"):
+                page.click("#pwdBtn")
+        expect(page.locator('a[href="/settings/rules"]')).to_have_count(0)
+        _nav(page, "/invoices")
+        page.locator('#invFilterForm input[name="q"]').fill(admin_invoice)
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.locator('#invFilterForm button[type="submit"]').click()
+        expect(page.locator("tr", has_text=admin_invoice)).to_have_count(0)
+
+        # 管理员停用员工 → 该账号无法登录；再启用
+        _logout(page, base)
+        _login(page, base)
+        _nav(page, "/settings/team")
+        row = page.locator("#userRows tr", has_text="ui_emp_multi")
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            row.get_by_role("button", name="停用", exact=True).click()
+        _logout(page, base)
+        page.fill("#username", "ui_emp_multi")
+        page.fill("#password", employee_pwd)
+        page.click("#loginBtn")
+        expect(page.locator("#loginErr")).to_be_visible()
+        expect(page.locator("#loginErr")).to_contain_text("停用")
+        _login(page, base)
+        _nav(page, "/settings/team")
+        row = page.locator("#userRows tr", has_text="ui_emp_multi")
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            row.get_by_role("button", name="启用", exact=True).click()
+
+        # 删除员工 → 席位释放、按钮恢复可用
+        row = page.locator("#userRows tr", has_text="ui_emp_multi")
+        row.get_by_role("button", name="删除", exact=True).click()
+        expect(page.locator("#modal")).to_be_visible()
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            page.click("#cfOk")
+        _nav(page, "/settings/team")
+        expect(page.locator("#userRows tr[data-id]")).to_have_count(2)
+        expect(page.locator(".tm-seat")).to_contain_text("2 / 3")
+        expect(page.get_by_role("button", name="添加成员", exact=True)).to_be_enabled()
+
+        # 审计日志：建号/停用/启用/删除都必须留痕
+        _nav(page, "/settings/security")
+        page.locator(".tab", has_text="审计日志").click()
+        tbody = page.locator("#sgAuditTbody")
+        expect(tbody).to_contain_text("删除账号", timeout=30000)
+        expect(tbody).to_contain_text("ui_emp_multi")
+        expect(tbody).to_contain_text("创建账号")
+        expect(tbody).to_contain_text("停用账号")
+        expect(tbody).to_contain_text("启用账号")
+    finally:
+        if not page.url.endswith("/login"):
+            try:
+                _logout(page, base)
+            except Exception:
+                pass
+        if page.url.endswith("/login"):
+            _login(page, base)
 
 
 def test_real_restart_preserves_data_and_column_preferences(desktop):
