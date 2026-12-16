@@ -38,6 +38,10 @@ DEFAULT_EXE = Path(os.environ.get(
     "FAPIAO_DESKTOP_EXE", r"D:\FapiaoAssistant\发票报销核对助手.exe"))
 DEFAULT_ADMIN = "Admin@123456"
 
+# 真实发票样本目录（PDF / 图片 / OFD）。目录不存在时自动跳过该步骤。
+INVOICE_SAMPLES = Path(os.environ.get(
+    "FAPIAO_INVOICE_SAMPLES", r"C:\Users\Administrator\Desktop\总\总\发票"))
+
 # 已知且无害的非 2xx：favicon 不存在、演示页客服二维码文件缺失（页面有 onerror 兜底）、
 # 登录前页面轮询任务接口返回 401。其余非 2xx 都算问题。
 KNOWN_NOISE = ("/favicon.ico", "/demo/qr.png", "/api/match/tasks/current")
@@ -250,6 +254,62 @@ class Walker:
             return "弹窗可打开可取消"
         self.step("发票 导入弹窗", import_modal)
 
+        # 真实发票文件（PDF / 图片 OCR / OFD）真实上传解析 + 附件预览
+        def real_invoice_upload():
+            if not INVOICE_SAMPLES.is_dir():
+                raise AssertionError("发票样本目录不存在: " + str(INVOICE_SAMPLES))
+            pdfs = sorted(INVOICE_SAMPLES.glob("*.pdf"))
+            imgs = sorted(INVOICE_SAMPLES.glob("*.png")) + sorted(INVOICE_SAMPLES.glob("*.jpg"))
+            ofds = sorted(INVOICE_SAMPLES.glob("*.ofd"))
+            picks = ([pdfs[0]] if pdfs else []) + ([imgs[0]] if imgs else []) + \
+                    ([ofds[0]] if ofds else [])
+            assert picks, "样本目录下没有 PDF/图片/OFD 发票"
+            self.nav("/invoices")
+            # 清掉上一步遗留的关键词筛选
+            reset = page.locator("#invFilterForm").get_by_role("button", name="重置")
+            if page.locator('#invFilterForm input[name="q"]').input_value() and reset.count():
+                with page.expect_navigation(wait_until="domcontentloaded"):
+                    reset.click()
+            before = page.locator("table tbody tr").count()
+            page.get_by_role("button", name="上传发票文件", exact=True).click()
+            page.locator('#modal input[name="files"]').set_input_files([str(p) for p in picks])
+            with page.expect_navigation(wait_until="domcontentloaded", timeout=240000):
+                page.locator("#modal").get_by_role("button", name="上传并解析").click()
+            after = page.locator("table tbody tr").count()
+            texts = page.locator("table tbody tr").all_inner_texts()
+            parsed = sum(1 for t in texts if re.search(r"\d{8,}", t))
+            assert after > before, f"上传 {len(picks)} 个真实发票后列表未新增（{before}→{after}）"
+            assert parsed >= 1, "新增行中未看到发票号，解析可能失败"
+            self.shot("13b_真实发票_上传结果")
+            return f"样本={[p.suffix for p in picks]} 新增{after - before}行 含发票号{parsed}行"
+        self.step("发票 真实发票上传解析(PDF/图片/OFD)", real_invoice_upload)
+
+        def attachment_preview():
+            rows = page.locator("table tbody tr")
+            total = min(rows.count(), 6)
+            assert total > 0, "列表无数据，无法验证附件预览"
+            for i in range(total):
+                rows.nth(i).get_by_role("button", name=re.compile("操作")).click()
+                page.locator(".dropdown-menu.open").get_by_role(
+                    "button", name="详情", exact=True).click()
+                expect(page.locator("#invDrawer")).to_be_visible(timeout=15000)
+                expect(page.locator("#drawerFields")).not_to_be_empty(timeout=20000)
+                img = page.locator("#previewStage img.previewImg")
+                if img.count():
+                    w0 = img.evaluate("e => e.style.width")
+                    page.locator("#previewToolbar").get_by_role("button", name="放大").click()
+                    page.wait_for_timeout(300)
+                    w1 = img.evaluate("e => e.style.width")
+                    self.shot("13c_真实发票_详情预览")
+                    page.click(".drawer-close")
+                    expect(page.locator("#drawerMask")).to_be_hidden(timeout=10000)
+                    assert w0 != w1, f"点击放大后图片宽度未变化（{w0}）"
+                    return f"第{i + 1}行有原件；缩放 {w0}→{w1}"
+                page.click(".drawer-close")
+                expect(page.locator("#drawerMask")).to_be_hidden(timeout=10000)
+            raise AssertionError("前 6 行都没有可预览的发票原件")
+        self.step("发票 附件预览与缩放", attachment_preview)
+
         # 报销单
         def make_reb():
             self.nav("/reimburses")
@@ -308,6 +368,48 @@ class Walker:
             assert not missing, "核心规则未渲染: " + ",".join(missing)
             return "4 条内置规则均已渲染"
         self.step("系统设置 核心规则渲染", core_rules)
+
+        # 公司抬头：新增一次，再用同一税号添加，必须给出「已存在」提示（BUG-07 用户侧表现）
+        def company_duplicate():
+            page.click("#addCompanyBtn")
+            page.fill("#cmName", "走查测试公司")
+            page.fill("#cmTax", "91330100WALK00001X")
+            page.click("#cmSave")
+            expect(page.locator("#companyListArea")).to_contain_text("走查测试公司", timeout=20000)
+            before_rows = page.locator("#companyListArea .company-row, #companyListArea tbody tr").count()
+
+            page.click("#addCompanyBtn")
+            page.fill("#cmName", "走查重复公司")
+            page.fill("#cmTax", "91330100WALK00001X")
+            # 直接校验这次真实点击触发的 POST 响应，避免 toast 被上一条成功提示覆盖造成误判
+            with page.expect_response(
+                    lambda r: "/api/companies" in r.url and r.request.method == "POST",
+                    timeout=20000) as ri:
+                page.click("#cmSave")
+            body = ri.value.json()
+            data = body.get("data") or {}
+            blocked = (body.get("ok") is False) or (data.get("ok") is False)
+            msg = data.get("message") or body.get("message") or ""
+            self.shot("17b_公司抬头_重复税号提示")
+            assert blocked, f"重复税号未被拦截: {body}"
+            assert "已存在" in msg, f"提示文案异常: {body}"
+            after_rows = page.locator("#companyListArea .company-row, #companyListArea tbody tr").count()
+            assert after_rows == before_rows, f"重复提交后公司条数变化 {before_rows}→{after_rows}"
+            return f"重复税号被拦截，提示「{msg}」，条数保持 {after_rows}"
+        self.step("系统设置 公司抬头重复税号", company_duplicate)
+
+        # 敏感词：新增标签 → 保存 → 刷新后仍在（真实持久化）
+        def sensitive_word():
+            self.nav("/settings/rules")
+            page.fill("#riskTagInput", "走查测试词")
+            page.press("#riskTagInput", "Enter")
+            page.get_by_role("button", name="保存风控设置").click()
+            expect(page.locator("#riskMsg")).to_contain_text("已保存", timeout=15000)
+            page.reload(wait_until="domcontentloaded")
+            expect(page.locator("#riskTagBox")).to_contain_text("走查测试词", timeout=15000)
+            self.shot("17c_敏感词_保存后持久化")
+            return "敏感词已保存并在刷新后保留"
+        self.step("系统设置 敏感词新增与持久化", sensitive_word)
 
         def categories():
             self.goto_settings("categories")
