@@ -22,6 +22,10 @@ ROOT = os.path.dirname(os.path.abspath(SPECPATH))
 APP_NAME = "发票报销核对助手"
 
 datas = [(os.path.join(ROOT, "app", "web", "templates"), "app/web/templates")]
+# 演示页 /demo/play 直接读取 demo_assets/demo_showcase.html，漏打包会导致该页 500
+_demo_assets = os.path.join(ROOT, "app", "web", "demo_assets")
+if os.path.isdir(_demo_assets):
+    datas.append((_demo_assets, "app/web/demo_assets"))
 binaries = []
 # filelock 为桌面启动器的函数内导入，显式声明防止漏打包
 hiddenimports = ["filelock"]
