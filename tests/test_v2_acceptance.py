@@ -372,42 +372,56 @@ class TestRoleMatrix:
 
 
 class TestFreeGate:
-    @pytest.mark.parametrize("path,feature", [
+    """免费体验闸门：体验期内全功能放行，用尽后统一回收（v1.1 授权策略）。"""
+
+    TRIAL_PATHS = [
         ("/api/invoices/export", "export"),
         ("/api/report/data", "report"),
         ("/api/report/export", "export"),
         ("/api/match/tasks/current", "matching"),
         ("/api/reimburses/templates", "reimburse"),
+    ]
+    TRIAL_PAGES = ("/matches", "/report", "/reimburses")
+
+    @pytest.mark.parametrize("path,feature", TRIAL_PATHS)
+    def test_trial_features_open_during_trial(self, free_client, path, feature):
+        r = free_client.get(path)
+        assert r.status_code == 200, f"{path} 体验期内不应被付费墙拦截: {r.text[:200]}"
+
+    @pytest.mark.parametrize("path,feature", [
         ("/api/audit", "audit"),
         ("/api/handover/export", "handover"),
     ])
-    def test_api_blocked_with_feature_code(self, free_client, path, feature):
+    def test_non_trial_features_still_blocked(self, free_client, path, feature):
         r = free_client.get(path)
         assert r.status_code == 403
         body = r.json()
         assert body["code"] == "UPGRADE_REQUIRED"
         assert body["feature"] == feature
 
-    def test_rule_write_blocked(self, free_client):
+    def test_rule_and_category_writable_during_trial(self, free_client):
         r = free_client.post("/api/rules", data={"name": "x", "rule_type": "amount",
                                                  "scope": "invoice"})
-        assert r.status_code == 403 and r.json()["feature"] == "rules"
-
-    def test_custom_category_write_blocked_but_read_allowed(self, free_client):
+        assert r.status_code == 200, r.text[:200]
         assert free_client.get("/api/categories").status_code == 200
         r = free_client.post("/api/categories", data={"name": "测试分类"})
-        assert r.status_code == 403
-        assert r.json()["feature"] == "custom_categories"
+        assert r.status_code == 200, r.text[:200]
 
-    @pytest.mark.parametrize("path,feature", [
-        ("/matches", "matching"), ("/report", "report"),
-        ("/reimburses", "reimburse"),
-    ])
-    def test_pages_redirect_to_plans(self, free_client, path, feature):
-        r = free_client.get(path, follow_redirects=False)
-        assert r.status_code in (302, 303, 307)
-        assert "/plans" in r.headers["location"]
-        assert f"feature={feature}" in r.headers["location"]
+    @pytest.mark.parametrize("path", TRIAL_PAGES)
+    def test_pages_open_during_trial(self, free_client, path):
+        assert free_client.get(path, follow_redirects=False).status_code == 200
+
+    def test_expired_blocks_trial_features_and_pages(self, free_client, monkeypatch):
+        from app.service import license_service
+        monkeypatch.setattr(license_service, "trial_expired", lambda: True)
+        for path, _feature in self.TRIAL_PATHS:
+            r = free_client.get(path)
+            assert r.status_code == 403, f"{path} 体验用尽后应被拦截"
+            assert r.json()["code"] == "TRIAL_EXPIRED"
+        for path in self.TRIAL_PAGES:
+            r = free_client.get(path, follow_redirects=False)
+            assert r.status_code in (302, 303, 307)
+            assert "/plans?trial=expired" in r.headers["location"]
 
 
 class TestReadonlyAndSubLock:
@@ -513,9 +527,11 @@ class TestInvoiceDomain:
         preview = client.get(f"/api/invoices/{r['invoice_id']}").json()["data"]
         assert float(preview["invoice"]["total_amount"]) == 100.01
 
-    def test_red_flush_negative_allowed(self, client):
+    def test_red_flush_negative_rejected_by_core_rule(self, client):
+        """负数发票按红冲识别并保留原值，但默认核心规则「拦截红冲」会转为 ABNORMAL。"""
         r = v2.create_invoice(client, "RED-1", "-100.00", amount="-100.00")
-        assert r["ok"] is True
+        assert r["ok"] is False and "红冲" in r["message"]
+        assert r["status"] == "ABNORMAL"
         preview = client.get(f"/api/invoices/{r['invoice_id']}").json()["data"]
         assert float(preview["invoice"]["total_amount"]) == -100.0
         assert preview["invoice"].get("is_red_flush") in (1, True)
