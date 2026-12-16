@@ -948,3 +948,51 @@ class TestDeviceRole:
         lic = env["lic"]
         lic.apply_license_code(_license(env, role="master"))
         assert lic.device_role() == "master"
+
+
+# ---------------------------------------------------------------- 企业邀请码 / 子设备绑定
+class TestInviteCodeAndSubBind:
+    """多设备协同：主设备发邀请码、子设备凭邀请码绑定（云端交互用桩函数覆盖）。"""
+
+    def test_invite_requires_enterprise(self, env):
+        lic = env["lic"]
+        with pytest.raises(lic.LicenseError) as exc:
+            lic.invite_code()
+        assert "企业版" in str(exc.value)
+
+    def test_invite_returns_master_code(self, env):
+        lic = env["lic"]
+        code = _license(env, plan="enterprise", role="master")
+        lic.apply_license_code(code)
+        assert lic.invite_code() == code      # 邀请码即本机授权码原文，供子设备绑定
+
+    def test_sub_device_cannot_issue_invite(self, env):
+        lic = env["lic"]
+        lic.apply_license_code(_license(env, plan="enterprise", role="sub"),
+                               allow_core_match=True)
+        with pytest.raises(lic.LicenseError) as exc:
+            lic.invite_code()
+        assert "子设备" in str(exc.value)
+
+    def test_bind_rejects_empty_code(self, env):
+        with pytest.raises(env["lic"].CloudError) as exc:
+            env["lic"].bind_sub_device("")
+        assert "邀请码" in str(exc.value)
+
+    def test_bind_reports_cloud_rejection(self, env, monkeypatch):
+        lic = env["lic"]
+        monkeypatch.setattr(lic, "_post", lambda path, body: {
+            "ok": False, "message": "邀请码无效或已过期"})
+        with pytest.raises(lic.CloudError) as exc:
+            lic.bind_sub_device("INVALID-CODE")
+        assert "邀请码无效" in str(exc.value)
+
+    def test_bind_success_applies_sub_license(self, env, monkeypatch):
+        lic = env["lic"]
+        sub_code = _license(env, plan="enterprise", role="sub")
+        monkeypatch.setattr(lic, "_post", lambda path, body: {
+            "ok": True, "license_code": sub_code})
+        lic.bind_sub_device("MASTER-CODE")
+        assert lic.device_role() == "sub"
+        assert lic.current()["plan"] == "enterprise"
+
